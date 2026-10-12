@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="2.5.3"
+VERSION="2.5.4"
 REPO_RAW_URL="https://raw.githubusercontent.com/thang-brian/aws-tool/refs/heads/master"
 
 if [ -f "$HOME/.aws/aws-tools.env" ]; then
@@ -420,7 +420,7 @@ sync_win_size(fd)
 signal.signal(signal.SIGWINCH, lambda signum, frame: sync_win_size(fd))
 
 switched = False
-suppress_next = False
+suppress_until_login = False
 NL = bytes([10])
 CRLF = bytes([13, 10])
 old_settings = termios.tcgetattr(sys.stdin)
@@ -442,15 +442,15 @@ try:
                 sys.stdout.flush()
                 os.write(fd, b"sudo su - ec2-user" + NL)
                 switched = True
-                suppress_next = True
+                suppress_until_login = True
                 continue
-            if suppress_next:
-                cleaned = data.replace(b"sudo su - ec2-user" + CRLF, b"").replace(b"sudo su - ec2-user" + bytes([13]), b"").replace(b"sudo su - ec2-user", b"")
-                if cleaned:
-                    os.write(sys.stdout.fileno(), cleaned)
-                    sys.stdout.flush()
+            if suppress_until_login:
                 if b"Last login" in data or b"ec2-user@" in data:
-                    suppress_next = False
+                    idx = data.find(b"Last login")
+                    if idx == -1: idx = data.find(b"ec2-user@")
+                    os.write(sys.stdout.fileno(), data[idx:])
+                    sys.stdout.flush()
+                    suppress_until_login = False
             else:
                 os.write(sys.stdout.fileno(), data)
                 sys.stdout.flush()
