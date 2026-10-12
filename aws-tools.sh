@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="2.5.1"
+VERSION="2.5.2"
 REPO_RAW_URL="https://raw.githubusercontent.com/thang-brian/aws-tool/refs/heads/master"
 
 if [ -f "$HOME/.aws/aws-tools.env" ]; then
@@ -420,6 +420,7 @@ sync_win_size(fd)
 signal.signal(signal.SIGWINCH, lambda signum, frame: sync_win_size(fd))
 
 switched = False
+suppress_next = False
 old_settings = termios.tcgetattr(sys.stdin)
 tty.setraw(sys.stdin)
 
@@ -433,11 +434,24 @@ try:
         if fd in r:
             data = os.read(fd, 1024)
             if not data: break
-            os.write(sys.stdout.fileno(), data)
-            sys.stdout.flush()
-            if not switched and (b"sh-4.2$" in data or b"$ " in data):
-                os.write(fd, b"sudo su - ec2-user\n")
+            if not switched and b"sh-4.2$" in data:
+                idx = data.find(b"sh-4.2$") + len(b"sh-4.2$")
+                os.write(sys.stdout.fileno(), data[:idx] + b" sudo su - ec2-user\\r\\n")
+                sys.stdout.flush()
+                os.write(fd, b"sudo su - ec2-user\\n")
                 switched = True
+                suppress_next = True
+                continue
+            if suppress_next:
+                cleaned = data.replace(b"sudo su - ec2-user\\r\\n", b"").replace(b"sudo su - ec2-user\\r", b"").replace(b"sudo su - ec2-user", b"")
+                if cleaned:
+                    os.write(sys.stdout.fileno(), cleaned)
+                    sys.stdout.flush()
+                if b"Last login" in data or b"ec2-user@" in data:
+                    suppress_next = False
+            else:
+                os.write(sys.stdout.fileno(), data)
+                sys.stdout.flush()
 finally:
     termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
 '
