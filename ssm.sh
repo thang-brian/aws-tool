@@ -490,13 +490,16 @@ cmd_web() {
   fi
 
   cleanup_hosts() {
-    local c_id="${1:-}" c_sso_id="${2:-}" c_sso_pid="${3:-}" c_sso_marker="${4:-}" c_proxy_pid="${5:-}"
+    local c_id="${1:-}" c_sso_id="${2:-}" c_sso_pid="${3:-}" c_sso_marker="${4:-}" c_proxy_pid="${5:-}" c_cert_dir="${6:-}"
     echo "" >&2
     if [ -n "$c_proxy_pid" ]; then
       sudo kill "$c_proxy_pid" 2>/dev/null || true
     fi
     if [ -n "$c_sso_pid" ]; then
       kill "$c_sso_pid" 2>/dev/null || true
+    fi
+    if [ -n "$c_cert_dir" ]; then
+      rm -rf "$c_cert_dir" 2>/dev/null || true
     fi
     echo "Đang dọn /etc/hosts..." >&2
     if [ -n "$c_id" ]; then
@@ -507,10 +510,10 @@ cmd_web() {
     fi
     echo "Đã dọn xong /etc/hosts." >&2
   }
-  trap "cleanup_hosts '$id' '${sso_id:-}' '' '${sso_marker:-}' ''" EXIT INT TERM
+  trap "cleanup_hosts '$id' '${sso_id:-}' '' '${sso_marker:-}' '' ''" EXIT INT TERM
 
   # Dùng Private IP của chính EC2 thay cho 127.0.0.1 (tránh lỗi "Forwarding to IP address 127.0.0.1 is forbidden")
-  local target_host="127.0.0.1" sso_target_host="127.0.0.1" proxy_pid=""
+  local target_host="127.0.0.1" sso_target_host="127.0.0.1" proxy_pid="" cert_dir=""
   target_host="$(aws_ ec2 describe-instances --instance-ids "$id" \
     --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text 2>/dev/null || true)"
   [ -n "$target_host" ] && [ "$target_host" != "None" ] || target_host="127.0.0.1"
@@ -524,75 +527,115 @@ cmd_web() {
       --parameters "$(jq -nc --arg h "$sso_target_host" --arg p "$sso_rport" --arg l "$sso_lport" \
         '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')" >/tmp/aws-tools-ssm-sso.log 2>&1 &
     sso_pid=$!
-    trap "cleanup_hosts '$id' '$sso_id' '$sso_pid' '$sso_marker' ''" EXIT INT TERM
+    trap "cleanup_hosts '$id' '$sso_id' '$sso_pid' '$sso_marker' '' ''" EXIT INT TERM
   fi
 
-  # Mở reverse proxy nhẹ trên port 80 để Web + SSO dùng chung port 80 (không vỡ CSS/JS/link vì mất :8080/:8081)
-  local use_port80=0
+  # Mở reverse proxy nhẹ trên 127.0.0.1:80 (HTTP) + 127.0.0.1:443 (HTTPS self-signed tạm, không đụng Keychain)
+  local use_port80=0 use_port443=0
   if [ "$rport" = "80" ] && ! lsof -nP -iTCP:80 -sTCP:LISTEN >/dev/null 2>&1; then
+    local cert_file="" key_file="" san_list="" cn_domain=""
+    if command -v openssl >/dev/null 2>&1 && ! lsof -nP -iTCP:443 -sTCP:LISTEN >/dev/null 2>&1; then
+      cert_dir="$(mktemp -d)"
+      chmod 700 "$cert_dir"
+      for d in $clean_domains ${sso_domain:-}; do
+        [ -n "$d" ] || continue
+        [ -n "$cn_domain" ] || cn_domain="$d"
+        san_list="${san_list:+$san_list,}DNS:${d}"
+      done
+      if [ -n "$san_list" ] && openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+        -keyout "$cert_dir/key.pem" -out "$cert_dir/cert.pem" \
+        -subj "/CN=${cn_domain}" -addext "subjectAltName=${san_list}" >/dev/null 2>&1; then
+        chmod 600 "$cert_dir/key.pem"
+        cert_file="$cert_dir/cert.pem"
+        key_file="$cert_dir/key.pem"
+        use_port443=1
+      fi
+    fi
+
     sudo python3 -c '
-import http.client, http.server, sys
+import http.client, http.server, ssl, sys, threading
 
 web_port = int(sys.argv[1])
 sso_port = int(sys.argv[2]) if sys.argv[2] else 0
 sso_host = sys.argv[3].lower() if len(sys.argv) > 3 else ""
+cert_file = sys.argv[4] if len(sys.argv) > 4 else ""
+key_file = sys.argv[5] if len(sys.argv) > 5 else ""
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade"}
 
-class Proxy(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    def log_message(self, fmt, *args):
-        pass
-    def _forward(self):
-        host_hdr = self.headers.get("Host", "")
-        host_only = host_hdr.split(":")[0].lower()
-        port = sso_port if (sso_port and sso_host and host_only == sso_host) else web_port
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        body = self.rfile.read(length) if length > 0 else None
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
-        headers["Connection"] = "close"
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-        try:
-            conn.request(self.command, self.path, body=body, headers=headers)
-            resp = conn.getresponse()
-            data = resp.read()
-            self.send_response(resp.status, resp.reason)
-            for k, v in resp.getheaders():
-                if k.lower() not in HOP and k.lower() != "content-length":
-                    self.send_header(k, v)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
+def make_handler(proto):
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, fmt, *args):
             pass
-        except Exception as e:
-            msg = f"Proxy error: {e}\n".encode()
-            self.send_response(502)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(msg)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(msg)
-        finally:
-            conn.close()
-    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _forward
+        def _forward(self):
+            host_hdr = self.headers.get("Host", "")
+            host_only = host_hdr.split(":")[0].lower()
+            port = sso_port if (sso_port and sso_host and host_only == sso_host) else web_port
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length > 0 else None
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            headers["X-Forwarded-Proto"] = proto
+            headers["Connection"] = "close"
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+            try:
+                conn.request(self.command, self.path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() not in HOP and k.lower() != "content-length":
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                msg = f"Proxy error: {e}\n".encode()
+                self.send_response(502)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(msg)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(msg)
+            finally:
+                conn.close()
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _forward
+    return Proxy
 
-http.server.ThreadingHTTPServer(("127.0.0.1", 80), Proxy).serve_forever()
-' "$lport" "${sso_lport:-0}" "${sso_domain:-}" >/tmp/aws-tools-ssm-proxy.log 2>&1 &
+http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 80), make_handler("http"))
+threads = [threading.Thread(target=http_srv.serve_forever, daemon=True)]
+if cert_file and key_file:
+    https_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 443), make_handler("https"))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+    https_srv.socket = ctx.wrap_socket(https_srv.socket, server_side=True)
+    threads.append(threading.Thread(target=https_srv.serve_forever, daemon=True))
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+' "$lport" "${sso_lport:-0}" "${sso_domain:-}" "$cert_file" "$key_file" >/tmp/aws-tools-ssm-proxy.log 2>&1 &
     proxy_pid=$!
     use_port80=1
-    trap "cleanup_hosts '$id' '${sso_id:-}' '${sso_pid:-}' '${sso_marker:-}' '$proxy_pid'" EXIT INT TERM
+    trap "cleanup_hosts '$id' '${sso_id:-}' '${sso_pid:-}' '${sso_marker:-}' '$proxy_pid' '$cert_dir'" EXIT INT TERM
   fi
 
   echo "" >&2
   echo "Mở trình duyệt tại:" >&2
   if [ "$use_port80" = "1" ]; then
+    local disp_scheme="http"
+    [ "$use_port443" = "1" ] && disp_scheme="https"
     for d in $clean_domains; do
-      echo "  http://${d}" >&2
+      echo "  ${disp_scheme}://${d}  (hỗ trợ cả http://)" >&2
     done
     if [ -n "$sso_id" ] && [ -n "$sso_domain" ]; then
-      echo "  http://${sso_domain} (SSO)" >&2
+      echo "  ${disp_scheme}://${sso_domain} (SSO)" >&2
+    fi
+    if [ "$use_port443" = "1" ]; then
+      echo "  (HTTPS dùng chứng chỉ self-signed tạm — lần đầu Chrome cảnh báo chỉ cần bấm Advanced → Proceed)" >&2
     fi
   else
     for d in $clean_domains; do
