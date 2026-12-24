@@ -490,8 +490,11 @@ cmd_web() {
   fi
 
   cleanup_hosts() {
-    local c_id="${1:-}" c_sso_id="${2:-}" c_sso_pid="${3:-}" c_sso_marker="${4:-}"
+    local c_id="${1:-}" c_sso_id="${2:-}" c_sso_pid="${3:-}" c_sso_marker="${4:-}" c_proxy_pid="${5:-}"
     echo "" >&2
+    if [ -n "$c_proxy_pid" ]; then
+      sudo kill "$c_proxy_pid" 2>/dev/null || true
+    fi
     if [ -n "$c_sso_pid" ]; then
       kill "$c_sso_pid" 2>/dev/null || true
     fi
@@ -504,10 +507,10 @@ cmd_web() {
     fi
     echo "Đã dọn xong /etc/hosts." >&2
   }
-  trap "cleanup_hosts '$id' '${sso_id:-}' '' '${sso_marker:-}'" EXIT INT TERM
+  trap "cleanup_hosts '$id' '${sso_id:-}' '' '${sso_marker:-}' ''" EXIT INT TERM
 
   # Dùng Private IP của chính EC2 thay cho 127.0.0.1 (tránh lỗi "Forwarding to IP address 127.0.0.1 is forbidden")
-  local target_host="127.0.0.1" sso_target_host="127.0.0.1"
+  local target_host="127.0.0.1" sso_target_host="127.0.0.1" proxy_pid=""
   target_host="$(aws_ ec2 describe-instances --instance-ids "$id" \
     --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text 2>/dev/null || true)"
   [ -n "$target_host" ] && [ "$target_host" != "None" ] || target_host="127.0.0.1"
@@ -516,22 +519,91 @@ cmd_web() {
     sso_target_host="$(aws_ ec2 describe-instances --instance-ids "$sso_id" \
       --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text 2>/dev/null || true)"
     [ -n "$sso_target_host" ] && [ "$sso_target_host" != "None" ] || sso_target_host="127.0.0.1"
-    local sso_scheme="https"
-    [ "$sso_rport" = "80" ] && sso_scheme="http"
     echo "Đang mở tunnel SSO nền (${sso_id}: ${sso_target_host}:${sso_rport} → localhost:${sso_lport})..." >&2
     aws_ ssm start-session --target "$sso_id" --document-name AWS-StartPortForwardingSessionToRemoteHost \
       --parameters "$(jq -nc --arg h "$sso_target_host" --arg p "$sso_rport" --arg l "$sso_lport" \
         '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')" >/tmp/aws-tools-ssm-sso.log 2>&1 &
     sso_pid=$!
-    trap "cleanup_hosts '$id' '$sso_id' '$sso_pid' '$sso_marker'" EXIT INT TERM
-    echo "  SSO: ${sso_scheme}://${sso_domain}:${sso_lport}" >&2
+    trap "cleanup_hosts '$id' '$sso_id' '$sso_pid' '$sso_marker' ''" EXIT INT TERM
+  fi
+
+  # Mở reverse proxy nhẹ trên port 80 để Web + SSO dùng chung port 80 (không vỡ CSS/JS/link vì mất :8080/:8081)
+  local use_port80=0
+  if [ "$rport" = "80" ] && ! lsof -nP -iTCP:80 -sTCP:LISTEN >/dev/null 2>&1; then
+    sudo python3 -c '
+import http.client, http.server, sys
+
+web_port = int(sys.argv[1])
+sso_port = int(sys.argv[2]) if sys.argv[2] else 0
+sso_host = sys.argv[3].lower() if len(sys.argv) > 3 else ""
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade"}
+
+class Proxy(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args):
+        pass
+    def _forward(self):
+        host_hdr = self.headers.get("Host", "")
+        host_only = host_hdr.split(":")[0].lower()
+        port = sso_port if (sso_port and sso_host and host_only == sso_host) else web_port
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(length) if length > 0 else None
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        headers["Connection"] = "close"
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            conn.request(self.command, self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            self.send_response(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                if k.lower() not in HOP and k.lower() != "content-length":
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            msg = f"Proxy error: {e}\n".encode()
+            self.send_response(502)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(msg)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(msg)
+        finally:
+            conn.close()
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _forward
+
+http.server.ThreadingHTTPServer(("127.0.0.1", 80), Proxy).serve_forever()
+' "$lport" "${sso_lport:-0}" "${sso_domain:-}" >/tmp/aws-tools-ssm-proxy.log 2>&1 &
+    proxy_pid=$!
+    use_port80=1
+    trap "cleanup_hosts '$id' '${sso_id:-}' '${sso_pid:-}' '${sso_marker:-}' '$proxy_pid'" EXIT INT TERM
   fi
 
   echo "" >&2
   echo "Mở trình duyệt tại:" >&2
-  for d in $clean_domains; do
-    echo "  ${scheme}://${d}:${lport}" >&2
-  done
+  if [ "$use_port80" = "1" ]; then
+    for d in $clean_domains; do
+      echo "  http://${d}" >&2
+    done
+    if [ -n "$sso_id" ] && [ -n "$sso_domain" ]; then
+      echo "  http://${sso_domain} (SSO)" >&2
+    fi
+  else
+    for d in $clean_domains; do
+      echo "  ${scheme}://${d}:${lport}" >&2
+    done
+    if [ -n "$sso_id" ] && [ -n "$sso_domain" ]; then
+      local sso_scheme="https"
+      [ "$sso_rport" = "80" ] && sso_scheme="http"
+      echo "  ${sso_scheme}://${sso_domain}:${sso_lport} (SSO)" >&2
+    fi
+  fi
   echo "Giữ terminal này mở. Bấm Ctrl+C để đóng tunnel & tự động dọn /etc/hosts." >&2
   echo "" >&2
 
@@ -597,7 +669,7 @@ cmd_db() {
   printf '%s' "$token" | pbcopy
   cat >&2 <<EOF
 Đã copy mật khẩu vào clipboard. Trong DBeaver:
-  Host: 127.0.0.1   Port: $lport   User: ${user:-(user DB của bạn)}   Password: Cmd+V
+  Host: 127.0.0.1   Port: $lport   User: ${user:-(user DB của bạn)}   Mật khẩu: dán từ clipboard (Cmd+V)
   $( [ -z "$pass" ] && echo "SSL: bật Use SSL, CA = $HOME/aws-tools-db/global-bundle.pem" )
 EOF
   echo "localhost:$lport ⇒ $host:$port qua $id. Giữ terminal này mở, Ctrl+C để đóng tunnel." >&2
