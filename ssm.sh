@@ -453,9 +453,9 @@ cmd_web() {
         esac
       fi
     elif [ "$quick" != "1" ] && [ -n "$cfg_sso_domain" ]; then
-      # Lần đầu: đọc SSO_DOMAIN từ ~/.aws/aws-tools.env và tự dò EC2 đang Online
+      # Lần đầu: đọc SSO_DOMAIN từ ~/.aws/aws-tools.env và tự dò EC2 khớp từ khóa theo ranh giới từ (tránh khớp nhầm "cssoft")
       local auto_sso_id
-      auto_sso_id="$(instances 2>/dev/null | awk -F'\t' -v k="$(printf '%s' "$cfg_sso_kw" | tr '[:upper:]' '[:lower:]')" 'index(tolower($2),k) && $4=="Online" {print $1; exit}' || true)"
+      auto_sso_id="$(instances 2>/dev/null | awk -F'\t' -v k="$(printf '%s' "$cfg_sso_kw" | tr '[:upper:]' '[:lower:]')" 'tolower($2) ~ "(^|[-_])" k "([-_]|$)" && $4=="Online" {print $1; exit}' || true)"
       if [ -n "$auto_sso_id" ]; then
         read -r -p "Mở kèm SSO ($cfg_sso_domain → $auto_sso_id, ${cfg_sso_rport}→${cfg_sso_lport})? [Y/n]: " sso_ans </dev/tty
         case "$sso_ans" in
@@ -521,7 +521,7 @@ cmd_web() {
     echo "Đang mở tunnel SSO nền (${sso_id}: ${sso_target_host}:${sso_rport} → localhost:${sso_lport})..." >&2
     aws_ ssm start-session --target "$sso_id" --document-name AWS-StartPortForwardingSessionToRemoteHost \
       --parameters "$(jq -nc --arg h "$sso_target_host" --arg p "$sso_rport" --arg l "$sso_lport" \
-        '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')" >/dev/null 2>&1 &
+        '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')" >/tmp/aws-tools-ssm-sso.log 2>&1 &
     sso_pid=$!
     trap "cleanup_hosts '$id' '$sso_id' '$sso_pid' '$sso_marker'" EXIT INT TERM
     echo "  SSO: ${sso_scheme}://${sso_domain}:${sso_lport}" >&2
