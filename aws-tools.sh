@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="2.6.1"
+VERSION="2.8.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/thang-brian/aws-tool/refs/heads/master"
 
 if [ -f "$HOME/.aws/aws-tools.env" ]; then
@@ -442,8 +442,9 @@ run_menu() {
     echo "3. 🛢️  Mở đường hầm (Tunnel) tới Database qua EC2 (không cần Bastion)"
     echo "4. 🚀 Auto-Connect DBeaver (Không cần Setup DBeaver)"
     echo "5. 💻 Quản lý & Kết nối SSH Server / VS Code (CRUD)"
+    echo "6. 🌐 Mở Web test nội bộ trên EC2 (tự ánh xạ /etc/hosts + tự dọn)"
     echo "=================================================="
-    printf "👉 Chọn [1-5]: "
+    printf "👉 Chọn [1-6]: "
     read MENU_CHOICE
 
     if [ "$MENU_CHOICE" = "1" ]; then
@@ -499,6 +500,13 @@ run_menu() {
         fi
     elif [ "$MENU_CHOICE" = "5" ]; then
         manage_ssh_servers
+    elif [ "$MENU_CHOICE" = "6" ]; then
+        local ssm_script="$(get_ssm_script)"
+        if [ -x "$ssm_script" ]; then
+            "$ssm_script" -p prod web
+        else
+            echo "❌ Không tìm thấy ssm.sh"
+        fi
     else
         echo "❌ Không hợp lệ."
     fi
@@ -514,6 +522,7 @@ case "$1" in
     "tunnel") run_tunnel "$2" "$3" ;;
     "dbeaver") run_dbeaver "$2" "$3" ;;
     "ssh") shift; "$(get_ssm_script)" -p prod connect "$@" ;;
+    "web") shift; "$(get_ssm_script)" -p prod web "$@" ;;
     "ssm") shift; "$(get_ssm_script)" "$@" ;;
     "ssh-server"|"server") manage_ssh_servers ;;
     *) 

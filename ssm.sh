@@ -7,6 +7,7 @@
 #   ssm [-p profile] run <tên|id> [-a] -- <lệnh>               # chạy lệnh (bằng root), in kết quả
 #                                                              #   -a: chạy trên MỌI instance khớp tên
 #   ssm [-p profile] forward <tên|id> [host:]port [local_port] # port-forward về localhost
+#   ssm [-p profile] web <tên|id> [domains] [rport] [lport]    # tự mở tunnel + /etc/hosts (tự dọn khi Ctrl+C)
 #   ssm [-p profile] db [tên DB] [instance trung gian]         # tunnel tới DB, không cần bastion
 #     Đọc DB_HOST_/DB_PORT_/LOCAL_PORT_/DB_USER_/DB_PASS_<TÊN> trong ~/.aws/aws-tools.env.
 #     Đi qua một instance có SSM Online, cùng mạng với DB (VD: web server của chính dịch vụ đó).
@@ -105,8 +106,67 @@ cmd_connect() {
   fi
   id="$(resolve "$kw")"
   if [ -n "$user" ]; then
-    aws_ ssm start-session --target "$id" --document-name AWS-StartInteractiveCommand \
-      --parameters "$(jq -nc --arg c "sudo su - $user" '{command: [$c]}')"
+    # Dùng session mặc định + auto sudo su qua PTY (không cần quyền AWS-StartInteractiveCommand)
+    python3 -c '
+import pty, os, sys, select, signal, fcntl, termios, tty
+
+target, profile, region, switch_user = sys.argv[1:5]
+cmd = ["aws", "--profile", profile]
+if region:
+    cmd += ["--region", region]
+cmd += ["ssm", "start-session", "--target", target]
+
+def sync_win_size(fd):
+    try:
+        size = fcntl.ioctl(sys.stdin.fileno(), termios.TIOCGWINSZ, b"\0" * 8)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
+    except Exception:
+        pass
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("aws", cmd)
+
+sync_win_size(fd)
+signal.signal(signal.SIGWINCH, lambda signum, frame: sync_win_size(fd))
+
+switched = False
+suppress_until_login = False
+sw_cmd = f"sudo su - {switch_user}".encode()
+old_settings = termios.tcgetattr(sys.stdin)
+tty.setraw(sys.stdin)
+
+try:
+    while True:
+        r, _, _ = select.select([sys.stdin, fd], [], [])
+        if sys.stdin in r:
+            data = os.read(sys.stdin.fileno(), 1024)
+            if not data:
+                break
+            os.write(fd, data)
+        if fd in r:
+            data = os.read(fd, 1024)
+            if not data:
+                break
+            if not switched and (b"sh-4.2$" in data or b"sh-5.2$" in data or b"$ " in data):
+                os.write(fd, sw_cmd + b"\n")
+                switched = True
+                suppress_until_login = True
+                continue
+            if suppress_until_login:
+                if b"Last login" in data or (switch_user.encode() + b"@") in data:
+                    idx = data.find(b"Last login")
+                    if idx == -1:
+                        idx = data.find(switch_user.encode() + b"@")
+                    os.write(sys.stdout.fileno(), data[idx:])
+                    sys.stdout.flush()
+                    suppress_until_login = False
+            else:
+                os.write(sys.stdout.fileno(), data)
+                sys.stdout.flush()
+finally:
+    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
+' "$id" "$PROFILE" "$REGION" "$user"
   else
     aws_ ssm start-session --target "$id"
   fi
@@ -139,18 +199,120 @@ cmd_run() {
 
 cmd_forward() {
   local kw="${1:?Thiếu tên hoặc id instance}" spec="${2:?Thiếu [host:]port}" lport="${3:-}" host="" port id
-  case "$spec" in *:*) host="${spec%:*}"; port="${spec##*:}" ;; *) port="$spec" ;; esac
+  case "$spec" in *:*) host="${spec%:*}"; port="${spec##*:}" ;; *) host="127.0.0.1"; port="$spec" ;; esac
   lport="${lport:-$port}"
   id="$(resolve "$kw")"
-  echo "localhost:$lport ⇒ ${host:-$id}:$port (Ctrl+C để dừng)" >&2
-  if [ -n "$host" ]; then
-    aws_ ssm start-session --target "$id" --document-name AWS-StartPortForwardingSessionToRemoteHost \
-      --parameters "$(jq -nc --arg h "$host" --arg p "$port" --arg l "$lport" \
-        '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')"
-  else
-    aws_ ssm start-session --target "$id" --document-name AWS-StartPortForwardingSession \
-      --parameters "$(jq -nc --arg p "$port" --arg l "$lport" '{portNumber: [$p], localPortNumber: [$l]}')"
+  echo "localhost:$lport ⇒ ${host}:$port qua $id (Ctrl+C để dừng)" >&2
+  # Luôn dùng AWS-StartPortForwardingSessionToRemoteHost (mặc định host=127.0.0.1) để tránh bị IAM chặn AWS-StartPortForwardingSession
+  aws_ ssm start-session --target "$id" --document-name AWS-StartPortForwardingSessionToRemoteHost \
+    --parameters "$(jq -nc --arg h "$host" --arg p "$port" --arg l "$lport" \
+      '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')"
+}
+
+cmd_web() {
+  local kw="${1:-}" domains_raw="${2:-}" rport="${3:-443}" lport="${4:-8443}"
+  local id marker scheme hosts_line d clean_domains=""
+  [ -n "$kw" ] || read -r -p "Tên EC2 (VD: illust, photo; Enter = tất cả): " kw </dev/tty
+  id="$(resolve "$kw")"
+
+  if [ -z "$domains_raw" ]; then
+    local r53_profile="${R53_PROFILE:-default}" ips pub_ip priv_ip zone_ids z found="" pick_raw item
+    ips="$(aws_ ec2 describe-instances --instance-ids "$id" \
+      --query 'Reservations[0].Instances[0].[PublicIpAddress || `-`, PrivateIpAddress || `-`]' \
+      --output text 2>/dev/null || true)"
+    pub_ip="$(printf '%s' "$ips" | awk '{print $1}')"
+    priv_ip="$(printf '%s' "$ips" | awk '{print $2}')"
+    [ "$pub_ip" = "-" ] && pub_ip=""
+    [ "$priv_ip" = "-" ] && priv_ip=""
+
+    if [ -n "$pub_ip" ] || [ -n "$priv_ip" ]; then
+      echo "Đang quét Route 53 (profile '$r53_profile') cho IP ${pub_ip:-?}${priv_ip:+ / $priv_ip}..." >&2
+      zone_ids="$(aws --profile "$r53_profile" route53 list-hosted-zones \
+        --query 'HostedZones[].Id' --output text 2>/dev/null || true)"
+      for z in $zone_ids; do
+        found+="$(aws --profile "$r53_profile" route53 list-resource-record-sets \
+          --hosted-zone-id "$z" --output json 2>/dev/null \
+          | jq -r --arg pub "$pub_ip" --arg priv "$priv_ip" '
+            .ResourceRecordSets[]
+            | select(.Type == "A" and .ResourceRecords != null)
+            | select(any(.ResourceRecords[]; ($pub != "" and .Value == $pub) or ($priv != "" and .Value == $priv)))
+            | .Name | sub("\\.$"; "")
+          ' 2>/dev/null || true)"$'\n'
+      done
+      found="$(printf '%s' "$found" | awk 'NF' | sort -u)"
+    fi
+
+    if [ -n "$found" ]; then
+      local total
+      total="$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
+      echo "Tìm thấy $total domain Route 53 trỏ vào $id:" >&2
+      printf '%s\n' "$found" | awk '{printf "  %2d) %s\n", NR, $0}' >&2
+      echo "   a) Chọn tất cả" >&2
+      read -r -p "Chọn (VD: 1, 1,3, a, hoặc nhập domain khác): " pick_raw </dev/tty
+      if [ "$pick_raw" = "a" ] || [ "$pick_raw" = "A" ]; then
+        domains_raw="$(printf '%s\n' "$found" | tr '\n' ' ')"
+      else
+        for item in $(printf '%s' "$pick_raw" | tr ',' ' '); do
+          case "$item" in
+            ''|*[!0-9]*)
+              domains_raw="${domains_raw:+$domains_raw }$item"
+              ;;
+            *)
+              if [ "$item" -ge 1 ] && [ "$item" -le "$total" ]; then
+                d="$(printf '%s\n' "$found" | sed -n "${item}p")"
+                domains_raw="${domains_raw:+$domains_raw }$d"
+              else
+                die "Số lựa chọn không hợp lệ: $item"
+              fi
+              ;;
+          esac
+        done
+      fi
+    else
+      echo "Không tìm thấy A record Route 53 nào khớp IP của $id." >&2
+      read -r -p "Domain test (cách nhau bởi dấu cách hoặc dấu phẩy, VD: test-a.illust-ac.com): " domains_raw </dev/tty
+    fi
   fi
+  for d in $(printf '%s' "$domains_raw" | tr ',' ' '); do
+    case "$d" in
+      ''|*[!a-zA-Z0-9.-]*) die "Domain không hợp lệ: $d" ;;
+    esac
+    clean_domains="${clean_domains:+$clean_domains }$d"
+  done
+  [ -n "$clean_domains" ] || die "Chưa nhập domain nào."
+
+  case "$rport" in ''|*[!0-9]*) die "Remote port không hợp lệ: $rport" ;; esac
+  case "$lport" in ''|*[!0-9]*) die "Local port không hợp lệ: $lport" ;; esac
+
+  scheme="https"
+  [ "$rport" = "80" ] && scheme="http"
+
+  marker="# aws-tools-ssm:${id}"
+  hosts_line="127.0.0.1 ${clean_domains} ${marker}"
+
+  echo "Cập nhật /etc/hosts (cần mật khẩu máy Mac nếu được hỏi)..." >&2
+  sudo sed -i '' "/# aws-tools-ssm:${id}\$/d" /etc/hosts
+  printf '%s\n' "$hosts_line" | sudo tee -a /etc/hosts >/dev/null
+
+  cleanup_hosts() {
+    echo "" >&2
+    echo "Đang dọn /etc/hosts (${marker})..." >&2
+    sudo sed -i '' "/# aws-tools-ssm:${id}\$/d" /etc/hosts 2>/dev/null || true
+    echo "Đã dọn xong /etc/hosts." >&2
+  }
+  trap cleanup_hosts EXIT INT TERM
+
+  echo "" >&2
+  echo "Mở trình duyệt tại:" >&2
+  for d in $clean_domains; do
+    echo "  ${scheme}://${d}:${lport}" >&2
+  done
+  echo "Giữ terminal này mở. Bấm Ctrl+C để đóng tunnel & tự động dọn /etc/hosts." >&2
+  echo "" >&2
+
+  aws_ ssm start-session --target "$id" --document-name AWS-StartPortForwardingSessionToRemoteHost \
+    --parameters "$(jq -nc --arg h "127.0.0.1" --arg p "$rport" --arg l "$lport" \
+      '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')"
 }
 
 cmd_db() {
@@ -227,6 +389,7 @@ case "$CMD" in
   connect|c|ssh) cmd_connect "$@" ;;
   run|exec) cmd_run "$@" ;;
   forward|pf) cmd_forward "$@" ;;
+  web) cmd_web "$@" ;;
   db) cmd_db "$@" ;;
   help) usage 0 ;;
   *) usage ;;

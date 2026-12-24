@@ -168,11 +168,11 @@ def start_tunnel(server):
         print(f"✅ Tunnel cho {server['name']} (127.0.0.1:{port}) đã chạy sẵn!")
         return
 
-    params = json.dumps({"portNumber": ["22"], "localPortNumber": [str(port)]})
+    params = json.dumps({"host": ["127.0.0.1"], "portNumber": ["22"], "localPortNumber": [str(port)]})
     cmd = (
         f"aws ssm start-session "
         f"--target {instance_id} "
-        f"--document-name AWS-StartPortForwardingSession "
+        f"--document-name AWS-StartPortForwardingSessionToRemoteHost "
         f"--parameters '{params}' "
         f"--profile prod > /dev/null 2>&1 &"
     )
