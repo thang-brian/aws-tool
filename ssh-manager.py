@@ -15,20 +15,37 @@ def safe_input(prompt=""):
     except (KeyboardInterrupt, EOFError):
         return None
 
-def get_bastion_id():
-    b_id = os.environ.get("BASTION_ID", "")
-    if not b_id:
-        env_file = os.path.expanduser("~/.aws/aws-tools.env")
-        if os.path.exists(env_file):
-            try:
-                with open(env_file) as f:
-                    for line in f:
-                        if line.startswith("BASTION_ID="):
-                            b_id = line.split("=", 1)[1].strip().strip('"').strip("'")
-                            break
-            except Exception:
-                pass
-    return b_id
+def resolve_instance_id(server):
+    instance_id = server.get("instance_id", "").strip()
+    if instance_id.startswith("i-"):
+        return instance_id
+
+    host = server.get("host", "").strip()
+    if host.startswith("i-"):
+        return host
+
+    if not host:
+        return ""
+
+    try:
+        res = subprocess.run(
+            [
+                "aws", "--profile", "prod", "ec2", "describe-instances",
+                "--filters",
+                f"Name=private-ip-address,Values={host}",
+                "Name=instance-state-name,Values=running",
+                "--query", "Reservations[].Instances[].InstanceId",
+                "--output", "text",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().split()[0]
+    except Exception:
+        pass
+    return ""
 
 def load_servers():
     if not os.path.exists(SSH_SERVERS_FILE):
@@ -62,17 +79,20 @@ def sync_ssh_config(servers):
         new_block_lines = [marker_start]
         for s in servers:
             key_line = f"  IdentityFile {s['key']}" if s.get("key") else ""
+            instance_id = s.get("instance_id", "").strip()
+            target_host = instance_id if instance_id.startswith("i-") else s["host"]
             lines = [
                 f"Host {s['name']}",
-                f"  HostName {s['host']}",
+                f"  HostName {target_host}",
                 f"  User {s.get('user', 'ec2-user')}",
             ]
             if key_line:
                 lines.append(key_line)
-            lines.extend([
-                "  ProxyJump bastion",
-                ""
-            ])
+            if instance_id.startswith("i-"):
+                lines.append(
+                    "  ProxyCommand sh -c \"aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters 'portNumber=%p' --profile prod\""
+                )
+            lines.append("")
             new_block_lines.extend(lines)
         new_block_lines.append(marker_end)
         new_block = "\n".join(new_block_lines)
@@ -137,27 +157,27 @@ def is_port_listening(port):
         return False
 
 def start_tunnel(server):
-    bastion_id = get_bastion_id()
-    if not bastion_id:
-        print("⚠️ Không tìm thấy BASTION_ID để mở tunnel tự động.")
+    instance_id = resolve_instance_id(server)
+    if not instance_id:
+        print(f"⚠️ Không tìm thấy Instance ID SSM cho {server['name']} ({server.get('host', '')}).")
+        print("   Hãy cập nhật 'Instance ID' (i-xxxx) bằng mục [e] Sửa Server.")
         return
 
     port = server["port"]
-    host = server["host"]
     if is_port_listening(port):
         print(f"✅ Tunnel cho {server['name']} (127.0.0.1:{port}) đã chạy sẵn!")
         return
 
-    params = json.dumps({"host": [host], "portNumber": ["22"], "localPortNumber": [str(port)]})
+    params = json.dumps({"portNumber": ["22"], "localPortNumber": [str(port)]})
     cmd = (
         f"aws ssm start-session "
-        f"--target {bastion_id} "
-        f"--document-name AWS-StartPortForwardingSessionToRemoteHost "
+        f"--target {instance_id} "
+        f"--document-name AWS-StartPortForwardingSession "
         f"--parameters '{params}' "
         f"--profile prod > /dev/null 2>&1 &"
     )
     os.system(cmd)
-    print(f"🚀 Đã bật Tunnel ngầm cho {server['name']} (127.0.0.1:{port})")
+    print(f"🚀 Đã bật Tunnel SSM trực tiếp cho {server['name']} ({instance_id} -> 127.0.0.1:{port})")
 
 def main():
     while True:
@@ -219,6 +239,12 @@ def main():
                 print("❌ IP không được để trống!")
                 continue
 
+            inst_in = safe_input("👉 EC2 Instance ID (i-xxxx, Enter để tự tìm theo IP): ")
+            if inst_in is None:
+                print("\n⚠️ Đã hủy thêm server.")
+                continue
+            instance_id = inst_in or resolve_instance_id({"host": host})
+
             root_in = safe_input("👉 Thư mục code từ xa [Enter để mặc định /home/ec2-user]: ")
             if root_in is None:
                 print("\n⚠️ Đã hủy thêm server.")
@@ -248,6 +274,7 @@ def main():
             new_server = {
                 "name": name,
                 "host": host,
+                "instance_id": instance_id,
                 "port": port,
                 "user": usr,
                 "switch_user": sw,
@@ -285,6 +312,11 @@ def main():
                 if host is None: continue
                 host = host or s["host"]
 
+                inst_default = s.get("instance_id", "")
+                inst_in = safe_input(f"👉 EC2 Instance ID [{inst_default or 'tự tìm theo IP'}]: ")
+                if inst_in is None: continue
+                instance_id = inst_in or inst_default or resolve_instance_id({"host": host})
+
                 root = safe_input(f"👉 Thư mục code [{s.get('root', '/')}]: ")
                 if root is None: continue
                 root = root or s.get("root", "/")
@@ -299,6 +331,7 @@ def main():
 
                 s["name"] = name
                 s["host"] = host
+                s["instance_id"] = instance_id
                 s["root"] = root
                 s["switch_user"] = sw
                 s["key"] = key

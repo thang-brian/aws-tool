@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="2.5.4"
+VERSION="2.6.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/thang-brian/aws-tool/refs/heads/master"
 
 if [ -f "$HOME/.aws/aws-tools.env" ]; then
@@ -46,8 +46,10 @@ check_for_updates() {
         echo "⬇️  Đang tự động cập nhật..."
         curl -sL "$REPO_RAW_URL/aws-tools.sh${CACHE_BUST}" -o "$HOME/scripts/aws-tools.sh"
         curl -sL "$REPO_RAW_URL/ssh-manager.py${CACHE_BUST}" -o "$HOME/scripts/ssh-manager.py"
+        curl -sL "$REPO_RAW_URL/ssm.sh${CACHE_BUST}" -o "$HOME/scripts/ssm.sh"
         chmod +x "$HOME/scripts/aws-tools.sh"
         chmod +x "$HOME/scripts/ssh-manager.py"
+        chmod +x "$HOME/scripts/ssm.sh"
         echo "✅ Cập nhật thành công! Đang khởi động lại tool..."
         source "$HOME/scripts/aws-tools.sh" "$@"
         return 99 2>/dev/null || exit 99
@@ -149,6 +151,7 @@ get_db_config() {
     TOKEN=""
     
     eval "DB_HOST=\"\$DB_HOST_$target\""
+    eval "DB_TOKEN_HOST=\"\$DB_TOKEN_HOST_$target\""
     eval "DB_PORT=\"\$DB_PORT_$target\""
     eval "LOCAL_PORT=\"\$LOCAL_PORT_$target\""
     eval "STATIC_USER=\"\$DB_USER_$target\""
@@ -156,6 +159,8 @@ get_db_config() {
     eval "DB_DRIVER=\"\$DB_DRIVER_$target\""
     eval "DB_NAME=\"\$DB_NAME_$target\""
     eval "DBEAVER_NAME=\"\$DBEAVER_NAME_$target\""
+
+    if [ -z "$DB_TOKEN_HOST" ]; then DB_TOKEN_HOST="$DB_HOST"; fi
 
     if [ -z "$DB_PORT" ]; then DB_PORT="3306"; fi
     if [ -z "$LOCAL_PORT" ]; then LOCAL_PORT="3306"; fi
@@ -169,54 +174,97 @@ get_db_config() {
 }
 
 # ==========================================
-# 3. TUNNEL BASTION
+# 3. SSM HELPER & DB TUNNEL (NO BASTION)
 # ==========================================
+get_ssm_script() {
+    local ssm_script="$HOME/scripts/ssm.sh"
+    if [ ! -x "$ssm_script" ]; then
+        local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")" >/dev/null 2>&1 && pwd)"
+        if [ -x "$script_dir/ssm.sh" ]; then
+            ssm_script="$script_dir/ssm.sh"
+        fi
+    fi
+    echo "$ssm_script"
+}
+
+resolve_ssm_target() {
+    local kw="$1"
+    local interactive="${2:-0}"
+    if [[ "$kw" == i-* ]]; then
+        echo "$kw"
+        return 0
+    fi
+
+    local ec2 ssm rows exact count pick
+    ec2=$(aws --profile prod ec2 describe-instances \
+        --filters Name=instance-state-name,Values=running \
+        --query 'Reservations[].Instances[].[InstanceId, (Tags[?Key==`Name`].Value)[0] || `-`, PrivateIpAddress || `-`]' \
+        --output text 2>/dev/null)
+    if [ -z "$ec2" ]; then
+        echo "❌ Lỗi: Không lấy được danh sách EC2 với profile 'prod'." >&2
+        return 1
+    fi
+
+    ssm=$(aws --profile prod ssm describe-instance-information \
+        --query 'InstanceInformationList[].[InstanceId,PingStatus]' \
+        --output text 2>/dev/null)
+
+    rows=$(awk -F'\t' -v OFS='\t' -v k="$(echo "$kw" | tr '[:upper:]' '[:lower:]')" '
+        NR==FNR { st[$1]=$2; next }
+        $1 != "" {
+            status = ($1 in st ? st[$1] : "no-ssm")
+            if (status == "Online" && (k == "" || index(tolower($2), k) || index($1, k))) {
+                print $1, $2, $3, status
+            }
+        }
+    ' <(printf '%s\n' "$ssm") <(printf '%s\n' "$ec2") | sort -t$'\t' -k2,2)
+
+    if [ -z "$rows" ]; then
+        echo "❌ Lỗi: Không tìm thấy EC2 SSM Online khớp '$kw'." >&2
+        return 1
+    fi
+
+    exact=$(printf '%s\n' "$rows" | awk -F'\t' -v k="$kw" 'tolower($2)==tolower(k)')
+    [ -n "$exact" ] && rows="$exact"
+
+    count=$(printf '%s\n' "$rows" | wc -l | tr -d ' ')
+    if [ "$count" -eq 1 ]; then
+        printf '%s\n' "$rows" | awk -F'\t' '{printf "→ %s (%s, %s)\n", $2, $1, $4}' >&2
+        printf '%s\n' "$rows" | cut -f1
+        return 0
+    fi
+
+    if [ "$interactive" = "1" ] && [ -t 0 ]; then
+        echo "Có $count instance SSM Online khớp '$kw':" >&2
+        printf '%s\n' "$rows" | awk -F'\t' '{printf "  %2d) %-45s %-20s %-16s %s\n", NR, $2, $1, $3, $4}' >&2
+        printf "👉 Chọn (1-%s): " "$count" >&2
+        read pick </dev/tty
+        if ! [[ "$pick" =~ ^[0-9]+$ ]] || [ "$pick" -lt 1 ] || [ "$pick" -gt "$count" ]; then
+            echo "❌ Lựa chọn không hợp lệ." >&2
+            return 1
+        fi
+        printf '%s\n' "$rows" | sed -n "${pick}p" | cut -f1
+    else
+        printf '%s\n' "$rows" | head -n 1 | awk -F'\t' '{printf "→ %s (%s, %s)\n", $2, $1, $4}' >&2
+        printf '%s\n' "$rows" | head -n 1 | cut -f1
+    fi
+}
+
 run_tunnel() {
     local target=$1
+    local via="${2:-}"
     export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
-    get_db_config "$target" || return 1
-    
-    if is_port_in_use "$LOCAL_PORT"; then
-        echo "❌ Lỗi: Cổng $LOCAL_PORT đang được sử dụng. Vui lòng tắt tiến trình hoặc đóng Tunnel cũ trước."
-        return 1 2>/dev/null || exit 1
-    fi
-
-    if [ -n "$STATIC_PASS" ]; then
-        TOKEN="$STATIC_PASS"
-        if [ -n "$STATIC_USER" ]; then DB_USER="$STATIC_USER"; fi
-        echo "✅ Lấy mật khẩu tĩnh thành công!"
-    else
-        CURRENT_USER=$(aws sts get-caller-identity --query Arn --output text --profile base 2>/dev/null | awk -F/ '{print $NF}')
-        TOKEN=$(aws rds generate-db-auth-token \
-            --hostname "$DB_HOST" \
-            --port "$DB_PORT" \
-            --region "ap-northeast-1" \
-            --username "$CURRENT_USER" \
-            --profile base 2>/dev/null)
-    fi
-
-    if [ -n "$TOKEN" ]; then
-        echo -n "$TOKEN" | copy_to_clipboard
-        if [ -n "$STATIC_PASS" ]; then
-            echo "✅ Mật khẩu đã copy vào Clipboard!"
+    local ssm_script="$(get_ssm_script)"
+    if [ -x "$ssm_script" ]; then
+        if [ -n "$via" ]; then
+            "$ssm_script" -p prod db "$target" "$via"
         else
-            echo "✅ Token đã copy vào Clipboard! (User: $CURRENT_USER)"
+            "$ssm_script" -p prod db "$target"
         fi
-    else
-        echo "❌ Lỗi: Không lấy được DB Token!"
-        return 1 2>/dev/null || exit 1
+        return $?
     fi
-
-    echo "⏳ Đang mở đường hầm (Port Forwarding) qua Bastion tới $target..."
-    echo "🔑 Local Port: $LOCAL_PORT -> Remote Port: $DB_PORT"
-    aws ssm start-session \
-        --target "$BASTION_ID" \
-        --document-name AWS-StartPortForwardingSessionToRemoteHost \
-        --parameters "{\"host\":[\"$DB_HOST\"],\"portNumber\":[\"$DB_PORT\"],\"localPortNumber\":[\"$LOCAL_PORT\"]}" \
-        --profile prod > /dev/null 2>&1 &
-    
-    sleep 2
-    echo "✅ Tunnel đã chạy ngầm thành công! Bạn có thể tiếp tục dùng Tab này."
+    echo "❌ Lỗi: Không tìm thấy ssm.sh."
+    return 1 2>/dev/null || exit 1
 }
 
 # ==========================================
@@ -224,13 +272,16 @@ run_tunnel() {
 # ==========================================
 run_dbeaver() {
     local target=$1
+    local via="${2:-$(echo "$target" | cut -d_ -f1 | tr '[:upper:]' '[:lower:]')}"
     export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
     get_db_config "$target" || return 1
     
     if ! is_port_in_use "$LOCAL_PORT"; then
-        echo "⏳ Tunnel chưa mở! Đang tự động mở ngầm Port Forwarding tới $target..."
+        local ssm_target
+        ssm_target=$(resolve_ssm_target "$via" 0) || return 1
+        echo "⏳ Tunnel chưa mở! Đang tự động mở ngầm Port Forwarding tới $target qua $ssm_target..."
         aws ssm start-session \
-            --target "$BASTION_ID" \
+            --target "$ssm_target" \
             --document-name AWS-StartPortForwardingSessionToRemoteHost \
             --parameters "{\"host\":[\"$DB_HOST\"],\"portNumber\":[\"$DB_PORT\"],\"localPortNumber\":[\"$LOCAL_PORT\"]}" \
             --profile prod > /dev/null 2>&1 &
@@ -244,7 +295,7 @@ run_dbeaver() {
     else
         CURRENT_USER=$(aws sts get-caller-identity --query Arn --output text --profile base 2>/dev/null | awk -F/ '{print $NF}')
         TOKEN=$(aws rds generate-db-auth-token \
-            --hostname "$DB_HOST" \
+            --hostname "$DB_TOKEN_HOST" \
             --port "$DB_PORT" \
             --region "ap-northeast-1" \
             --username "$CURRENT_USER" \
@@ -269,13 +320,16 @@ run_dbeaver() {
 # ==========================================
 run_auto_dbeaver() {
     local target=$1
+    local via="${2:-$(echo "$target" | cut -d_ -f1 | tr '[:upper:]' '[:lower:]')}"
     export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
     get_db_config "$target" || return 1
     
     if ! is_port_in_use "$LOCAL_PORT"; then
-        echo "⏳ Tunnel chưa mở! Đang tự động mở ngầm Port Forwarding tới $target..."
+        local ssm_target
+        ssm_target=$(resolve_ssm_target "$via" 1) || return 1
+        echo "⏳ Tunnel chưa mở! Đang tự động mở ngầm Port Forwarding tới $target qua $ssm_target..."
         aws ssm start-session \
-            --target "$BASTION_ID" \
+            --target "$ssm_target" \
             --document-name AWS-StartPortForwardingSessionToRemoteHost \
             --parameters "{\"host\":[\"$DB_HOST\"],\"portNumber\":[\"$DB_PORT\"],\"localPortNumber\":[\"$LOCAL_PORT\"]}" \
             --profile prod > /dev/null 2>&1 &
@@ -290,7 +344,7 @@ run_auto_dbeaver() {
         CURRENT_USER=$(aws sts get-caller-identity --query Arn --output text --profile base 2>/dev/null | awk -F/ '{print $NF}')
         DB_USER="$CURRENT_USER"
         TOKEN=$(aws rds generate-db-auth-token \
-            --hostname "$DB_HOST" \
+            --hostname "$DB_TOKEN_HOST" \
             --port "$DB_PORT" \
             --region "ap-northeast-1" \
             --username "$CURRENT_USER" \
@@ -330,24 +384,26 @@ run_auto_dbeaver() {
 }
 
 # ==========================================
-# 4. BASTION SSH (FALLBACK)
+# 4. SSM DIRECT CONNECT (NO BASTION)
 # ==========================================
-run_ssh_bastion() {
-    local PEM_FILE=$1
-    if [ -z "$PEM_FILE" ]; then
-        echo "❌ Lỗi: Bạn chưa cung cấp đường dẫn tới file .pem"
-        echo "👉 Sử dụng: aws-tools ssh /path/to/key.pem"
-        return 1 2>/dev/null || exit 1
+run_ssm_connect() {
+    local ssm_script="$(get_ssm_script)"
+    if [ ! -x "$ssm_script" ]; then
+        echo "❌ Không tìm thấy ssm.sh"
+        return 1
     fi
-
-    echo "⏳ Đang kết nối SSH tới Bastion qua đường hầm SSM..."
-    ssh -i "$PEM_FILE" ec2-user@$BASTION_ID \
-        -o ProxyCommand="aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters 'portNumber=%p' --profile prod"
+    local ssm_kw ssm_user_ans
+    printf "👉 Tên instance (một phần tag Name, VD: illust, photo; Enter = tất cả): "
+    read ssm_kw
+    printf "👉 Vào thẳng user ec2-user? (Y/n): "
+    read ssm_user_ans
+    if [ "$ssm_user_ans" = "n" ] || [ "$ssm_user_ans" = "N" ]; then
+        "$ssm_script" -p prod connect "$ssm_kw"
+    else
+        "$ssm_script" -p prod connect "$ssm_kw" -u ec2-user
+    fi
 }
 
-# ==========================================
-# 5. MAIN MENU
-# ==========================================
 # ==========================================
 # 4.1 SSH SERVERS & VS CODE MANAGER (CRUD)
 # ==========================================
@@ -361,7 +417,6 @@ manage_ssh_servers() {
         chmod +x "$HOME/scripts/ssh-manager.py"
         helper_script="$HOME/scripts/ssh-manager.py"
     fi
-    export BASTION_ID
     python3 "$helper_script"
 }
 
@@ -373,9 +428,9 @@ run_menu() {
     echo "1. Đăng nhập qua Web / SSO (All in-One - Loại bỏ cơ chế Access keys)"
     echo "👉 Lần sử dụng tool đầu tiên: rm -rf ~/.aws/login/cache/*"
     echo "👉 Switch back role đang dùng ở web về lại default"
-    echo "--- KẾT NỐI SERVER & DB ---"
-    echo "2. 🖥️  SSH vào Bastion Host (Giao diện CLI)"
-    echo "3. 🛢️  Mở đường hầm (Tunnel) thủ công tới Database"
+    echo "--- KẾT NỐI SERVER & DB (SSM) ---"
+    echo "2. 🔌 Kết nối thẳng EC2 qua Session Manager (illust, photo, sso, ...)"
+    echo "3. 🛢️  Mở đường hầm (Tunnel) tới Database qua EC2 (không cần Bastion)"
     echo "4. 🚀 Auto-Connect DBeaver (Không cần Setup DBeaver)"
     echo "5. 💻 Quản lý & Kết nối SSH Server / VS Code (CRUD)"
     echo "=================================================="
@@ -399,71 +454,16 @@ run_menu() {
             echo "❌ Đăng nhập thất bại."
         fi
     elif [ "$MENU_CHOICE" = "2" ]; then
-        echo "⏳ Đang kết nối tới Bastion..."
-        python3 -c '
-import pty, os, sys, select, signal, fcntl, termios, tty
-
-def sync_win_size(fd):
-    try:
-        # Lấy kích thước cửa sổ hiện tại của terminal và gán sang pty
-        size = fcntl.ioctl(sys.stdin.fileno(), termios.TIOCGWINSZ, b"\0" * 8)
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
-    except Exception:
-        pass
-
-pid, fd = pty.fork()
-if pid == 0:
-    os.execvp("aws", ["aws", "ssm", "start-session", "--target", "'"$BASTION_ID"'", "--profile", "prod"])
-
-# Đồng bộ size ngay lúc khởi tạo và mỗi khi resize cửa sổ
-sync_win_size(fd)
-signal.signal(signal.SIGWINCH, lambda signum, frame: sync_win_size(fd))
-
-switched = False
-suppress_until_login = False
-NL = bytes([10])
-CRLF = bytes([13, 10])
-old_settings = termios.tcgetattr(sys.stdin)
-tty.setraw(sys.stdin)
-
-try:
-    while True:
-        r, _, _ = select.select([sys.stdin, fd], [], [])
-        if sys.stdin in r:
-            data = os.read(sys.stdin.fileno(), 1024)
-            if not data: break
-            os.write(fd, data)
-        if fd in r:
-            data = os.read(fd, 1024)
-            if not data: break
-            if not switched and b"sh-4.2$" in data:
-                idx = data.find(b"sh-4.2$") + len(b"sh-4.2$")
-                os.write(sys.stdout.fileno(), data[:idx] + b" sudo su - ec2-user" + CRLF)
-                sys.stdout.flush()
-                os.write(fd, b"sudo su - ec2-user" + NL)
-                switched = True
-                suppress_until_login = True
-                continue
-            if suppress_until_login:
-                if b"Last login" in data or b"ec2-user@" in data:
-                    idx = data.find(b"Last login")
-                    if idx == -1: idx = data.find(b"ec2-user@")
-                    os.write(sys.stdout.fileno(), data[idx:])
-                    sys.stdout.flush()
-                    suppress_until_login = False
-            else:
-                os.write(sys.stdout.fileno(), data)
-                sys.stdout.flush()
-finally:
-    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
-'
-    elif [ "$MENU_CHOICE" = "3" ] || [ "$MENU_CHOICE" = "4" ]; then
-        if [ "$MENU_CHOICE" = "3" ]; then
-            echo "Chọn DB muốn mở Tunnel thủ công:"
+        run_ssm_connect
+    elif [ "$MENU_CHOICE" = "3" ]; then
+        local ssm_script="$(get_ssm_script)"
+        if [ -x "$ssm_script" ]; then
+            "$ssm_script" -p prod db
         else
-            echo "Chọn DB muốn Auto-Connect:"
+            echo "❌ Không tìm thấy ssm.sh"
         fi
-        
+    elif [ "$MENU_CHOICE" = "4" ]; then
+        echo "Chọn DB muốn Auto-Connect:"
         local j=1
         for key in "${DB_KEYS[@]}"; do
             local display_name=$(echo "$key" | tr 'A-Z' 'a-z')
@@ -480,11 +480,7 @@ finally:
             for key in "${DB_KEYS[@]}"; do
                 if [ "$current_j" -eq "$DB_CHOICE" ]; then
                     local target=$(echo "$key" | tr 'A-Z' 'a-z')
-                    if [ "$MENU_CHOICE" = "3" ]; then
-                        run_tunnel "$target"
-                    else
-                        run_auto_dbeaver "$target"
-                    fi
+                    run_auto_dbeaver "$target"
                     break
                 fi
                 current_j=$((current_j+1))
@@ -506,9 +502,10 @@ check_for_updates
 if [ $? -eq 99 ]; then return 0 2>/dev/null || exit 0; fi
 
 case "$1" in
-    "tunnel") run_tunnel "$2" ;;
-    "dbeaver") run_dbeaver "$2" ;;
-    "ssh") run_ssh_bastion "$2" ;;
+    "tunnel") run_tunnel "$2" "$3" ;;
+    "dbeaver") run_dbeaver "$2" "$3" ;;
+    "ssh") shift; "$(get_ssm_script)" -p prod connect "$@" ;;
+    "ssm") shift; "$(get_ssm_script)" "$@" ;;
     "ssh-server"|"server") manage_ssh_servers ;;
     *) 
         setup_aws_config

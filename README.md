@@ -1,21 +1,22 @@
 # AWS Tools (Monolithic)
 
-Bộ công cụ tự động hoá mọi thao tác đăng nhập AWS và kết nối Database qua SSM (Không cần SSH/Key). Đã được tối ưu thành **1 file duy nhất**.
+Bộ công cụ tự động hoá thao tác đăng nhập AWS, kết nối thẳng EC2 và kết nối Database qua **AWS Session Manager (SSM)** (không cần Bastion Host / SSH key mở port).
 
 ## 1. Yêu cầu hệ thống (Prerequisites)
-Trước khi cài đặt Tool, máy bạn CẦN có sẵn 2 công cụ cốt lõi của AWS:
+Trước khi cài đặt Tool, máy bạn CẦN có sẵn 3 công cụ cốt lõi:
 1. **AWS CLI v2**: Cung cấp các lệnh gọi AWS.
 2. **Session Manager Plugin**: Cung cấp công nghệ mở Tunnel bảo mật (Bắt buộc).
+3. **jq**: Dùng để tạo tham số JSON an toàn cho `ssm.sh`.
 
 **Cài đặt trên Mac (Dùng Homebrew):**
 ```bash
-brew install awscli
+brew install awscli jq
 brew install --cask session-manager-plugin
 ```
 *(Đối với Windows, vui lòng tải bộ cài `.exe` hoặc `.msi` từ trang chủ AWS).*
 
 ## 2. Cài đặt Tool
-Vì lý do bảo mật, Tool này không chứa các thông tin nhạy cảm (Endpoint DB, Bastion ID).
+Vì lý do bảo mật, Tool này không chứa các thông tin nhạy cảm (Endpoint DB, Role name).
 Bạn cần xin file `secret.txt` từ Leader hoặc tải về máy, sau đó chạy lệnh cài đặt kèm theo đường dẫn file đó:
 ```bash
 # Thay /đường/dẫn/tới/secret.txt bằng đường dẫn thực tế trên máy bạn
@@ -30,7 +31,11 @@ Gõ lệnh `aws-tools` (hoặc lệnh cũ `aws-login` đều được) để m�
 ```bash
 aws-tools
 ```
-Tại Menu, bạn chọn **1** để xác thực Web, sau đó chọn từ **4-7** để mở đường hầm tới Database mong muốn.
+Tại Menu, bạn chọn **1** để xác thực Web/SSO, sau đó:
+- **2**: Kết nối thẳng EC2 qua Session Manager (`illust`, `photo`, `sso`, ...)
+- **3**: Mở đường hầm (Tunnel) tới Database qua EC2 có SSM `Online` (không cần Bastion)
+- **4**: Auto-Connect DBeaver
+- **5**: Quản lý & kết nối SSH Server / VS Code (trực tiếp qua SSM)
 
 ## 4. Tích hợp thẳng vào DBeaver (Kết nối 1-Click)
 Đây là tính năng tiện lợi nhất. Bạn **không cần mở Terminal**, chỉ cần cấu hình thẳng vào DBeaver.
@@ -48,10 +53,13 @@ Mỗi khi click Connect, tool sẽ tự mở đường hầm ngầm và copy m�
 
 ## 5. Dùng với DataGrip / Terminal
 Nếu bạn dùng tool khác không có tính năng Before Connection, bạn có thể gọi các lệnh tắt từ Terminal:
-- `aws-tools tunnel photo` (Mở hầm cho db photo)
-- `aws-tools dbeaver common` (Mở hầm & Copy Token DB common)
-- `aws-tools ssh /path/to/key.pem` (Kết nối SSH cũ qua Bastion - Nếu cần)
-- `aws-tools server` (Quản lý CRUD Server EC2 & VS Code)
+- `aws-tools ssm list [từ_khóa]` (Liệt kê EC2 đang chạy & trạng thái SSM)
+- `aws-tools ssh <tên|id> [-u ec2-user]` (Kết nối thẳng EC2 qua SSM, không cần Bastion)
+- `aws-tools ssm run <tên|id> [-a] -- '<lệnh>'` (Chạy lệnh từ xa qua SSM)
+- `aws-tools ssm forward <tên|id> [host:]port [local_port]` (Port forwarding bất kỳ qua SSM)
+- `aws-tools tunnel photo [instance_trung_gian]` (Mở hầm DB photo qua EC2 có SSM Online)
+- `aws-tools dbeaver common [instance_trung_gian]` (Mở hầm & Copy Token DB common)
+- `aws-tools server` (Quản lý CRUD Server EC2 & VS Code qua SSM)
 
 ## 6. Code trực tiếp trên Server EC2 qua VS Code (SSH FS)
 Tool hỗ trợ mount thẳng thư mục code trên Server EC2 (kể cả Amazon Linux 2 cũ) vào VS Code qua giao thức SSH FS (SFTP) mà không cần cài đặt bất kỳ bộ cài nào lên Server:

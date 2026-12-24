@@ -60,6 +60,17 @@ if ! command -v session-manager-plugin &> /dev/null; then
         exit 1
     fi
 fi
+
+if ! command -v jq &> /dev/null; then
+    echo "⚠️  Chưa cài đặt jq (cần cho ssm.sh)."
+    if command -v brew &> /dev/null; then
+        echo "⏳ Đang tự động cài đặt jq qua Homebrew..."
+        brew install jq
+    else
+        echo "❌ Vui lòng cài đặt jq trước khi chạy Script này!"
+        exit 1
+    fi
+fi
 echo "✅ Môi trường đạt chuẩn!"
 
 # 1. Tạo thư mục chứa script
@@ -79,7 +90,9 @@ echo "⬇️  Đang tải mã nguồn mới nhất..."
 if command -v curl &> /dev/null; then
     curl -sL "$REPO_RAW_URL/aws-tools.sh${CACHE_BUST}" -o "$INSTALL_DIR/aws-tools.sh"
     curl -sL "$REPO_RAW_URL/ssh-manager.py${CACHE_BUST}" -o "$INSTALL_DIR/ssh-manager.py"
+    curl -sL "$REPO_RAW_URL/ssm.sh${CACHE_BUST}" -o "$INSTALL_DIR/ssm.sh"
     chmod +x "$INSTALL_DIR/ssh-manager.py"
+    chmod +x "$INSTALL_DIR/ssm.sh"
 else
     echo "❌ Lỗi: Cần cài đặt lệnh 'curl' để có thể tải code từ Github!"
     exit 1
@@ -129,6 +142,8 @@ echo "👉 Hãy chạy lệnh sau để tải cấu hình mới vào Terminal:"
 echo "   source $PROFILE_FILE"
 echo ""
 echo "🔥 TỪ BÂY GIỜ, BẠN CÓ THỂ GÕ:"
-echo "   aws-tools              : Để mở Bảng điều khiển"
-echo "   aws-tools tunnel photo : Mở nhanh hầm DB photo"
-echo "   aws-tools dbeaver photo: Lệnh dán vào DBeaver"
+echo "   aws-tools                 : Để mở Bảng điều khiển"
+echo "   aws-tools ssm list        : Liệt kê EC2 đang chạy & trạng thái SSM"
+echo "   aws-tools ssh <tên>       : Kết nối thẳng EC2 qua SSM"
+echo "   aws-tools tunnel photo    : Mở nhanh hầm DB photo qua EC2 (không cần Bastion)"
+echo "   aws-tools dbeaver photo   : Lệnh dán vào DBeaver"
