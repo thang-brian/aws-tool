@@ -490,27 +490,40 @@ cmd_web() {
   fi
 
   cleanup_hosts() {
+    local c_id="${1:-}" c_sso_id="${2:-}" c_sso_pid="${3:-}" c_sso_marker="${4:-}"
     echo "" >&2
-    if [ -n "${sso_pid:-}" ]; then
-      kill "$sso_pid" 2>/dev/null || true
+    if [ -n "$c_sso_pid" ]; then
+      kill "$c_sso_pid" 2>/dev/null || true
     fi
     echo "Đang dọn /etc/hosts..." >&2
-    sudo sed -i '' "/# aws-tools-ssm:${id}\$/d" /etc/hosts 2>/dev/null || true
-    if [ -n "${sso_marker:-}" ]; then
-      sudo sed -i '' "/# aws-tools-ssm-sso:${sso_id}\$/d" /etc/hosts 2>/dev/null || true
+    if [ -n "$c_id" ]; then
+      sudo sed -i '' "/# aws-tools-ssm:${c_id}\$/d" /etc/hosts 2>/dev/null || true
+    fi
+    if [ -n "$c_sso_marker" ] && [ -n "$c_sso_id" ]; then
+      sudo sed -i '' "/# aws-tools-ssm-sso:${c_sso_id}\$/d" /etc/hosts 2>/dev/null || true
     fi
     echo "Đã dọn xong /etc/hosts." >&2
   }
-  trap cleanup_hosts EXIT INT TERM
+  trap "cleanup_hosts '$id' '${sso_id:-}' '' '${sso_marker:-}'" EXIT INT TERM
+
+  # Dùng Private IP của chính EC2 thay cho 127.0.0.1 (tránh lỗi "Forwarding to IP address 127.0.0.1 is forbidden")
+  local target_host="127.0.0.1" sso_target_host="127.0.0.1"
+  target_host="$(aws_ ec2 describe-instances --instance-ids "$id" \
+    --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text 2>/dev/null || true)"
+  [ -n "$target_host" ] && [ "$target_host" != "None" ] || target_host="127.0.0.1"
 
   if [ -n "$sso_id" ] && [ -n "$sso_domain" ]; then
+    sso_target_host="$(aws_ ec2 describe-instances --instance-ids "$sso_id" \
+      --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text 2>/dev/null || true)"
+    [ -n "$sso_target_host" ] && [ "$sso_target_host" != "None" ] || sso_target_host="127.0.0.1"
     local sso_scheme="https"
     [ "$sso_rport" = "80" ] && sso_scheme="http"
-    echo "Đang mở tunnel SSO nền (${sso_id}: 127.0.0.1:${sso_rport} → localhost:${sso_lport})..." >&2
+    echo "Đang mở tunnel SSO nền (${sso_id}: ${sso_target_host}:${sso_rport} → localhost:${sso_lport})..." >&2
     aws_ ssm start-session --target "$sso_id" --document-name AWS-StartPortForwardingSessionToRemoteHost \
-      --parameters "$(jq -nc --arg h "127.0.0.1" --arg p "$sso_rport" --arg l "$sso_lport" \
+      --parameters "$(jq -nc --arg h "$sso_target_host" --arg p "$sso_rport" --arg l "$sso_lport" \
         '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')" >/dev/null 2>&1 &
     sso_pid=$!
+    trap "cleanup_hosts '$id' '$sso_id' '$sso_pid' '$sso_marker'" EXIT INT TERM
     echo "  SSO: ${sso_scheme}://${sso_domain}:${sso_lport}" >&2
   fi
 
@@ -523,7 +536,7 @@ cmd_web() {
   echo "" >&2
 
   aws_ ssm start-session --target "$id" --document-name AWS-StartPortForwardingSessionToRemoteHost \
-    --parameters "$(jq -nc --arg h "127.0.0.1" --arg p "$rport" --arg l "$lport" \
+    --parameters "$(jq -nc --arg h "$target_host" --arg p "$rport" --arg l "$lport" \
       '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')"
 }
 
