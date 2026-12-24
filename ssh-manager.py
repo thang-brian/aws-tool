@@ -213,7 +213,7 @@ def main():
             print("2. Mở thư mục code trong VS Code:")
             print("   - Trên VS Code, bấm: Cmd + Shift + P")
             print("   - Gõ: SSH FS: Add as Workspace folder")
-            print("   - Chọn tên server (VD: photo-ac-thang, illust-ac-thang...)")
+            print("   - Chọn tên server (VD: web-dev, api-test...)")
             print("   => Toàn bộ file dự án sẽ hiện ngay trên Explorer bên trái!")
             print("")
             print("3. Mở Terminal với quyền user 'git':")

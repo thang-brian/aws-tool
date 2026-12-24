@@ -210,77 +210,78 @@ cmd_forward() {
 }
 
 cmd_web() {
-  local kw="${1:-}" domains_raw="${2:-}" rport="${3:-443}" lport="${4:-8443}"
-  local id marker scheme hosts_line d clean_domains=""
-  [ -n "$kw" ] || read -r -p "Tên EC2 (VD: illust, photo; Enter = tất cả): " kw </dev/tty
-  id="$(resolve "$kw")"
+  local hist_file="$HOME/.aws/ssm-web-history.json"
+  local quick=0
+  if [ "${1:-}" = "-q" ] || [ "${1:-}" = "--quick" ]; then
+    quick=1
+    shift
+  fi
+  local kw="${1:-}" domains_raw="${2:-}" rport="${3:-}" lport="${4:-}"
+  local id="" marker scheme hosts_line d clean_domains=""
 
-  if [ -z "$domains_raw" ]; then
-    local r53_profile="${R53_PROFILE:-default}" ips pub_ip priv_ip zone_ids z found="" pick_raw item
-    ips="$(aws_ ec2 describe-instances --instance-ids "$id" \
-      --query 'Reservations[0].Instances[0].[PublicIpAddress || `-`, PrivateIpAddress || `-`]' \
-      --output text 2>/dev/null || true)"
-    pub_ip="$(printf '%s' "$ips" | awk '{print $1}')"
-    priv_ip="$(printf '%s' "$ips" | awk '{print $2}')"
-    [ "$pub_ip" = "-" ] && pub_ip=""
-    [ "$priv_ip" = "-" ] && priv_ip=""
-
-    if [ -n "$pub_ip" ] || [ -n "$priv_ip" ]; then
-      local zones_raw zone_count filtered_zones z_filter="" z_id z_name z_idx=0
-      echo "Đang lấy danh sách Hosted Zone Route 53 (profile '$r53_profile') cho IP ${pub_ip:-?}${priv_ip:+ / $priv_ip}..." >&2
-      zones_raw="$(aws --profile "$r53_profile" route53 list-hosted-zones \
-        --query 'HostedZones[].[Id,Name]' --output text 2>/dev/null || true)"
-      zone_count="$(printf '%s\n' "$zones_raw" | awk 'NF' | wc -l | tr -d ' ')"
-
-      if [ "$zone_count" -gt 5 ]; then
-        echo "Có $zone_count Hosted Zone trên Route 53." >&2
-        read -r -p "Lọc zone theo từ khóa (VD: illust, photo; Enter = quét tất cả, '-' = bỏ qua để nhập domain tay): " z_filter </dev/tty
-      fi
-
-      if [ "$z_filter" != "-" ] && [ -n "$zones_raw" ]; then
-        filtered_zones="$(printf '%s\n' "$zones_raw" | awk -F'\t' -v k="$(printf '%s' "$z_filter" | tr '[:upper:]' '[:lower:]')" '
-          NF >= 2 && (k == "" || index(tolower($2), k)) { print $1 "\t" $2 }
-        ')"
-        local scan_total
-        scan_total="$(printf '%s\n' "$filtered_zones" | awk 'NF' | wc -l | tr -d ' ')"
-        if [ "$scan_total" -gt 0 ]; then
-          while IFS=$'\t' read -r z_id z_name; do
-            [ -n "$z_id" ] || continue
-            z_idx=$((z_idx + 1))
-            printf '\r  [%d/%d] Đang quét %-40s' "$z_idx" "$scan_total" "${z_name%.}" >&2
-            found+="$(aws --profile "$r53_profile" route53 list-resource-record-sets \
-              --hosted-zone-id "$z_id" --output json 2>/dev/null \
-              | jq -r --arg pub "$pub_ip" --arg priv "$priv_ip" '
-                .ResourceRecordSets[]
-                | select(.Type == "A" and .ResourceRecords != null)
-                | select(any(.ResourceRecords[]; ($pub != "" and .Value == $pub) or ($priv != "" and .Value == $priv)))
-                | .Name | sub("\\.$"; "")
-              ' 2>/dev/null || true)"$'\n'
-          done <<< "$filtered_zones"
-          echo "" >&2
+  # Nếu không truyền tham số và có lịch sử gần nhất → -q mở thẳng luôn, không hỏi
+  if [ -z "$kw" ] && [ -f "$hist_file" ]; then
+    local last_id last_domains last_rport last_lport again=""
+    last_id="$(jq -r '.last.id // empty' "$hist_file" 2>/dev/null || true)"
+    last_domains="$(jq -r '.last.domains // empty' "$hist_file" 2>/dev/null || true)"
+    last_rport="$(jq -r '.last.rport // "80"' "$hist_file" 2>/dev/null || true)"
+    last_lport="$(jq -r '.last.lport // "8080"' "$hist_file" 2>/dev/null || true)"
+    if [ -n "$last_id" ] && [ -n "$last_domains" ]; then
+      if [ "$quick" = "1" ]; then
+        echo "⚡ Mở nhanh: $last_domains ($last_id, port $last_rport → $last_lport)" >&2
+        id="$last_id"
+        domains_raw="$last_domains"
+        rport="$last_rport"
+        lport="$last_lport"
+      else
+        echo "Lần gần nhất: $last_domains ($last_id, port $last_rport → $last_lport)" >&2
+        read -r -p "Enter = mở lại ngay, 'n' = chọn server/domain khác: " again </dev/tty
+        if [ -z "$again" ]; then
+          id="$last_id"
+          domains_raw="$last_domains"
+          rport="$last_rport"
+          lport="$last_lport"
         fi
       fi
-      found="$(printf '%s' "$found" | awk 'NF' | sort -u)"
+    elif [ "$quick" = "1" ]; then
+      echo "Chưa có lịch sử kết nối web. Chuyển sang cấu hình lần đầu..." >&2
+      quick=0
     fi
+  elif [ "$quick" = "1" ] && [ -z "$kw" ]; then
+    echo "Chưa có lịch sử kết nối web. Chuyển sang cấu hình lần đầu..." >&2
+    quick=0
+  fi
 
-    if [ -n "$found" ]; then
-      local total
-      total="$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
-      echo "Tìm thấy $total domain Route 53 trỏ vào $id:" >&2
-      printf '%s\n' "$found" | awk '{printf "  %2d) %s\n", NR, $0}' >&2
-      echo "   a) Chọn tất cả" >&2
-      read -r -p "Chọn (VD: 1, 1,3, a, hoặc nhập domain khác): " pick_raw </dev/tty
+  rport="${rport:-80}"
+  lport="${lport:-8080}"
+
+  if [ -z "$id" ]; then
+    [ -n "$kw" ] || read -r -p "Tên EC2 (VD: illust, photo; Enter = tất cả): " kw </dev/tty
+    id="$(resolve "$kw")"
+  fi
+
+  if [ -z "$domains_raw" ]; then
+    local saved="" saved_count=0 pick_raw item found=""
+    if [ -f "$hist_file" ]; then
+      saved="$(jq -r --arg id "$id" '(.instances[$id] // [])[]' "$hist_file" 2>/dev/null | awk 'NF' | sort -u || true)"
+    fi
+    if [ -n "$saved" ]; then
+      saved_count="$(printf '%s\n' "$saved" | wc -l | tr -d ' ')"
+      echo "Domain đã dùng trên $id:" >&2
+      printf '%s\n' "$saved" | awk '{printf "  %2d) %s\n", NR, $0}' >&2
+      echo "   a) Chọn tất cả   r) Quét Route 53" >&2
+      read -r -p "Chọn (VD: 1, 1,2, a, r, hoặc nhập domain mới): " pick_raw </dev/tty
       if [ "$pick_raw" = "a" ] || [ "$pick_raw" = "A" ]; then
-        domains_raw="$(printf '%s\n' "$found" | tr '\n' ' ')"
-      else
+        domains_raw="$(printf '%s\n' "$saved" | tr '\n' ' ')"
+      elif [ "$pick_raw" != "r" ] && [ "$pick_raw" != "R" ]; then
         for item in $(printf '%s' "$pick_raw" | tr ',' ' '); do
           case "$item" in
             ''|*[!0-9]*)
               domains_raw="${domains_raw:+$domains_raw }$item"
               ;;
             *)
-              if [ "$item" -ge 1 ] && [ "$item" -le "$total" ]; then
-                d="$(printf '%s\n' "$found" | sed -n "${item}p")"
+              if [ "$item" -ge 1 ] && [ "$item" -le "$saved_count" ]; then
+                d="$(printf '%s\n' "$saved" | sed -n "${item}p")"
                 domains_raw="${domains_raw:+$domains_raw }$d"
               else
                 die "Số lựa chọn không hợp lệ: $item"
@@ -289,11 +290,102 @@ cmd_web() {
           esac
         done
       fi
-    else
-      echo "Không tìm thấy A record Route 53 nào khớp IP của $id." >&2
-      read -r -p "Domain test (cách nhau bởi dấu cách hoặc dấu phẩy, VD: test-a.illust-ac.com): " domains_raw </dev/tty
     fi
   fi
+
+  # Chỉ quét Route 53 khi chưa có domain và người dùng chọn 'r' hoặc chưa có lịch sử
+  if [ -z "$domains_raw" ]; then
+    local do_r53="y"
+    if [ ! -f "$hist_file" ] || [ "$(jq -r --arg id "$id" '(.instances[$id] // []) | length' "$hist_file" 2>/dev/null || echo 0)" -eq 0 ]; then
+      read -r -p "Domain test (cách nhau dấu cách/phẩy, hoặc 'r' để quét Route 53): " domains_raw </dev/tty
+      if [ "$domains_raw" = "r" ] || [ "$domains_raw" = "R" ]; then
+        domains_raw=""
+      else
+        do_r53="n"
+      fi
+    fi
+
+    if [ -z "$domains_raw" ] && [ "$do_r53" = "y" ]; then
+      local r53_profile="${R53_PROFILE:-default}" ips pub_ip priv_ip found="" pick_raw item
+      local zones_raw zone_count filtered_zones z_filter="" z_id z_name z_idx=0
+      ips="$(aws_ ec2 describe-instances --instance-ids "$id" \
+        --query 'Reservations[0].Instances[0].[PublicIpAddress || `-`, PrivateIpAddress || `-`]' \
+        --output text 2>/dev/null || true)"
+      pub_ip="$(printf '%s' "$ips" | awk '{print $1}')"
+      priv_ip="$(printf '%s' "$ips" | awk '{print $2}')"
+      [ "$pub_ip" = "-" ] && pub_ip=""
+      [ "$priv_ip" = "-" ] && priv_ip=""
+
+      if [ -n "$pub_ip" ] || [ -n "$priv_ip" ]; then
+        echo "Đang lấy danh sách Hosted Zone Route 53 (profile '$r53_profile') cho IP ${pub_ip:-?}${priv_ip:+ / $priv_ip}..." >&2
+        zones_raw="$(aws --profile "$r53_profile" route53 list-hosted-zones \
+          --query 'HostedZones[].[Id,Name]' --output text 2>/dev/null || true)"
+        zone_count="$(printf '%s\n' "$zones_raw" | awk 'NF' | wc -l | tr -d ' ')"
+
+        if [ "$zone_count" -gt 5 ]; then
+          echo "Có $zone_count Hosted Zone trên Route 53." >&2
+          read -r -p "Lọc zone theo từ khóa (VD: illust, photo; Enter = quét tất cả, '-' = bỏ qua): " z_filter </dev/tty
+        fi
+
+        if [ "$z_filter" != "-" ] && [ -n "$zones_raw" ]; then
+          filtered_zones="$(printf '%s\n' "$zones_raw" | awk -F'\t' -v k="$(printf '%s' "$z_filter" | tr '[:upper:]' '[:lower:]')" '
+            NF >= 2 && (k == "" || index(tolower($2), k)) { print $1 "\t" $2 }
+          ')"
+          local scan_total
+          scan_total="$(printf '%s\n' "$filtered_zones" | awk 'NF' | wc -l | tr -d ' ')"
+          if [ "$scan_total" -gt 0 ]; then
+            while IFS=$'\t' read -r z_id z_name; do
+              [ -n "$z_id" ] || continue
+              z_idx=$((z_idx + 1))
+              printf '\r  [%d/%d] Đang quét %-40s' "$z_idx" "$scan_total" "${z_name%.}" >&2
+              found+="$(aws --profile "$r53_profile" route53 list-resource-record-sets \
+                --hosted-zone-id "$z_id" --output json 2>/dev/null \
+                | jq -r --arg pub "$pub_ip" --arg priv "$priv_ip" '
+                  .ResourceRecordSets[]
+                  | select(.Type == "A" and .ResourceRecords != null)
+                  | select(any(.ResourceRecords[]; ($pub != "" and .Value == $pub) or ($priv != "" and .Value == $priv)))
+                  | .Name | sub("\\.$"; "")
+                ' 2>/dev/null || true)"$'\n'
+            done <<< "$filtered_zones"
+            echo "" >&2
+          fi
+        fi
+        found="$(printf '%s' "$found" | awk 'NF' | sort -u)"
+      fi
+
+      if [ -n "$found" ]; then
+        local total
+        total="$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
+        echo "Tìm thấy $total domain Route 53 trỏ vào $id:" >&2
+        printf '%s\n' "$found" | awk '{printf "  %2d) %s\n", NR, $0}' >&2
+        echo "   a) Chọn tất cả" >&2
+        read -r -p "Chọn (VD: 1, 1,3, a, hoặc nhập domain khác): " pick_raw </dev/tty
+        if [ "$pick_raw" = "a" ] || [ "$pick_raw" = "A" ]; then
+          domains_raw="$(printf '%s\n' "$found" | tr '\n' ' ')"
+        else
+          for item in $(printf '%s' "$pick_raw" | tr ',' ' '); do
+            case "$item" in
+              ''|*[!0-9]*)
+                domains_raw="${domains_raw:+$domains_raw }$item"
+                ;;
+              *)
+                if [ "$item" -ge 1 ] && [ "$item" -le "$total" ]; then
+                  d="$(printf '%s\n' "$found" | sed -n "${item}p")"
+                  domains_raw="${domains_raw:+$domains_raw }$d"
+                else
+                  die "Số lựa chọn không hợp lệ: $item"
+                fi
+                ;;
+            esac
+          done
+        fi
+      else
+        echo "Không tìm thấy A record Route 53 nào khớp IP của $id." >&2
+        read -r -p "Domain test (cách nhau dấu cách/phẩy): " domains_raw </dev/tty
+      fi
+    fi
+  fi
+
   for d in $(printf '%s' "$domains_raw" | tr ',' ' '); do
     case "$d" in
       ''|*[!a-zA-Z0-9.-]*) die "Domain không hợp lệ: $d" ;;
@@ -305,8 +397,84 @@ cmd_web() {
   case "$rport" in ''|*[!0-9]*) die "Remote port không hợp lệ: $rport" ;; esac
   case "$lport" in ''|*[!0-9]*) die "Local port không hợp lệ: $lport" ;; esac
 
+  # Lưu lịch sử để lần sau chỉ cần Enter mở lại ngay
+  mkdir -p "$(dirname "$hist_file")"
+  local domains_json tmp_hist
+  domains_json="$(printf '%s\n' $clean_domains | jq -R . | jq -s .)"
+  tmp_hist="$(mktemp)"
+  ( [ -f "$hist_file" ] && cat "$hist_file" || echo '{}' ) \
+    | jq --arg id "$id" --arg domains "$clean_domains" --arg rport "$rport" --arg lport "$lport" --argjson dlist "$domains_json" '
+      .last = {id: $id, domains: $domains, rport: $rport, lport: $lport}
+      | .instances[$id] = (((.instances[$id] // []) + $dlist) | unique)
+    ' > "$tmp_hist" && mv "$tmp_hist" "$hist_file" || rm -f "$tmp_hist"
+
   scheme="https"
   [ "$rport" = "80" ] && scheme="http"
+
+  # Đọc cấu hình SSO mặc định từ ~/.aws/aws-tools.env (không hardcode domain nội bộ trong repo public)
+  local env_file="$HOME/.aws/aws-tools.env"
+  local cfg_sso_domain="" cfg_sso_kw="sso" cfg_sso_rport="80" cfg_sso_lport="8081"
+  if [ -f "$env_file" ]; then
+    set +u
+    # shellcheck disable=SC1090
+    . "$env_file"
+    cfg_sso_domain="${SSO_DOMAIN:-}"
+    cfg_sso_kw="${SSO_EC2_KEYWORD:-sso}"
+    cfg_sso_rport="${SSO_REMOTE_PORT:-80}"
+    cfg_sso_lport="${SSO_LOCAL_PORT:-8081}"
+    set -u
+  fi
+
+  # Tự động tìm 1 instance SSO Online đầu tiên khi cần (không bắt user cấu hình 5 câu)
+  local sso_id="" sso_domain="" sso_rport="" sso_lport="" sso_ans="" sso_pid="" sso_marker=""
+  if [ -t 0 ]; then
+    local saved_sso_id saved_sso_domain saved_sso_rport saved_sso_lport
+    saved_sso_id="$(jq -r '.sso.id // empty' "$hist_file" 2>/dev/null || true)"
+    saved_sso_domain="$(jq -r --arg d "$cfg_sso_domain" '.sso.domain // $d' "$hist_file" 2>/dev/null || true)"
+    saved_sso_rport="$(jq -r --arg p "$cfg_sso_rport" '.sso.rport // $p' "$hist_file" 2>/dev/null || true)"
+    saved_sso_lport="$(jq -r --arg p "$cfg_sso_lport" '.sso.lport // $p' "$hist_file" 2>/dev/null || true)"
+
+    if [ -n "$saved_sso_id" ] && [ -n "$saved_sso_domain" ]; then
+      if [ "$quick" = "1" ]; then
+        sso_id="$saved_sso_id"
+        sso_domain="$saved_sso_domain"
+        sso_rport="$saved_sso_rport"
+        sso_lport="$saved_sso_lport"
+      else
+        read -r -p "Mở kèm SSO ($saved_sso_domain)? [Y/n]: " sso_ans </dev/tty
+        case "$sso_ans" in
+          n|N) ;;
+          *)
+            sso_id="$saved_sso_id"
+            sso_domain="$saved_sso_domain"
+            sso_rport="$saved_sso_rport"
+            sso_lport="$saved_sso_lport"
+            ;;
+        esac
+      fi
+    elif [ "$quick" != "1" ] && [ -n "$cfg_sso_domain" ]; then
+      # Lần đầu: đọc SSO_DOMAIN từ ~/.aws/aws-tools.env và tự dò EC2 đang Online
+      local auto_sso_id
+      auto_sso_id="$(instances 2>/dev/null | awk -F'\t' -v k="$(printf '%s' "$cfg_sso_kw" | tr '[:upper:]' '[:lower:]')" 'index(tolower($2),k) && $4=="Online" {print $1; exit}' || true)"
+      if [ -n "$auto_sso_id" ]; then
+        read -r -p "Mở kèm SSO ($cfg_sso_domain → $auto_sso_id, ${cfg_sso_rport}→${cfg_sso_lport})? [Y/n]: " sso_ans </dev/tty
+        case "$sso_ans" in
+          n|N) ;;
+          *)
+            sso_id="$auto_sso_id"
+            sso_domain="$cfg_sso_domain"
+            sso_rport="$cfg_sso_rport"
+            sso_lport="$cfg_sso_lport"
+            tmp_hist="$(mktemp)"
+            ( [ -f "$hist_file" ] && cat "$hist_file" || echo '{}' ) \
+              | jq --arg sid "$sso_id" --arg sd "$sso_domain" --arg sr "$sso_rport" --arg sl "$sso_lport" '
+                .sso = {id: $sid, domain: $sd, rport: $sr, lport: $sl}
+              ' > "$tmp_hist" && mv "$tmp_hist" "$hist_file" || rm -f "$tmp_hist"
+            ;;
+        esac
+      fi
+    fi
+  fi
 
   marker="# aws-tools-ssm:${id}"
   hosts_line="127.0.0.1 ${clean_domains} ${marker}"
@@ -315,13 +483,36 @@ cmd_web() {
   sudo sed -i '' "/# aws-tools-ssm:${id}\$/d" /etc/hosts
   printf '%s\n' "$hosts_line" | sudo tee -a /etc/hosts >/dev/null
 
+  if [ -n "$sso_id" ] && [ -n "$sso_domain" ]; then
+    sso_marker="# aws-tools-ssm-sso:${sso_id}"
+    sudo sed -i '' "/# aws-tools-ssm-sso:${sso_id}\$/d" /etc/hosts
+    printf '127.0.0.1 %s %s\n' "$sso_domain" "$sso_marker" | sudo tee -a /etc/hosts >/dev/null
+  fi
+
   cleanup_hosts() {
     echo "" >&2
-    echo "Đang dọn /etc/hosts (${marker})..." >&2
+    if [ -n "${sso_pid:-}" ]; then
+      kill "$sso_pid" 2>/dev/null || true
+    fi
+    echo "Đang dọn /etc/hosts..." >&2
     sudo sed -i '' "/# aws-tools-ssm:${id}\$/d" /etc/hosts 2>/dev/null || true
+    if [ -n "${sso_marker:-}" ]; then
+      sudo sed -i '' "/# aws-tools-ssm-sso:${sso_id}\$/d" /etc/hosts 2>/dev/null || true
+    fi
     echo "Đã dọn xong /etc/hosts." >&2
   }
   trap cleanup_hosts EXIT INT TERM
+
+  if [ -n "$sso_id" ] && [ -n "$sso_domain" ]; then
+    local sso_scheme="https"
+    [ "$sso_rport" = "80" ] && sso_scheme="http"
+    echo "Đang mở tunnel SSO nền (${sso_id}: 127.0.0.1:${sso_rport} → localhost:${sso_lport})..." >&2
+    aws_ ssm start-session --target "$sso_id" --document-name AWS-StartPortForwardingSessionToRemoteHost \
+      --parameters "$(jq -nc --arg h "127.0.0.1" --arg p "$sso_rport" --arg l "$sso_lport" \
+        '{host: [$h], portNumber: [$p], localPortNumber: [$l]}')" >/dev/null 2>&1 &
+    sso_pid=$!
+    echo "  SSO: ${sso_scheme}://${sso_domain}:${sso_lport}" >&2
+  fi
 
   echo "" >&2
   echo "Mở trình duyệt tại:" >&2
