@@ -226,19 +226,40 @@ cmd_web() {
     [ "$priv_ip" = "-" ] && priv_ip=""
 
     if [ -n "$pub_ip" ] || [ -n "$priv_ip" ]; then
-      echo "Đang quét Route 53 (profile '$r53_profile') cho IP ${pub_ip:-?}${priv_ip:+ / $priv_ip}..." >&2
-      zone_ids="$(aws --profile "$r53_profile" route53 list-hosted-zones \
-        --query 'HostedZones[].Id' --output text 2>/dev/null || true)"
-      for z in $zone_ids; do
-        found+="$(aws --profile "$r53_profile" route53 list-resource-record-sets \
-          --hosted-zone-id "$z" --output json 2>/dev/null \
-          | jq -r --arg pub "$pub_ip" --arg priv "$priv_ip" '
-            .ResourceRecordSets[]
-            | select(.Type == "A" and .ResourceRecords != null)
-            | select(any(.ResourceRecords[]; ($pub != "" and .Value == $pub) or ($priv != "" and .Value == $priv)))
-            | .Name | sub("\\.$"; "")
-          ' 2>/dev/null || true)"$'\n'
-      done
+      local zones_raw zone_count filtered_zones z_filter="" z_id z_name z_idx=0
+      echo "Đang lấy danh sách Hosted Zone Route 53 (profile '$r53_profile') cho IP ${pub_ip:-?}${priv_ip:+ / $priv_ip}..." >&2
+      zones_raw="$(aws --profile "$r53_profile" route53 list-hosted-zones \
+        --query 'HostedZones[].[Id,Name]' --output text 2>/dev/null || true)"
+      zone_count="$(printf '%s\n' "$zones_raw" | awk 'NF' | wc -l | tr -d ' ')"
+
+      if [ "$zone_count" -gt 5 ]; then
+        echo "Có $zone_count Hosted Zone trên Route 53." >&2
+        read -r -p "Lọc zone theo từ khóa (VD: illust, photo; Enter = quét tất cả, '-' = bỏ qua để nhập domain tay): " z_filter </dev/tty
+      fi
+
+      if [ "$z_filter" != "-" ] && [ -n "$zones_raw" ]; then
+        filtered_zones="$(printf '%s\n' "$zones_raw" | awk -F'\t' -v k="$(printf '%s' "$z_filter" | tr '[:upper:]' '[:lower:]')" '
+          NF >= 2 && (k == "" || index(tolower($2), k)) { print $1 "\t" $2 }
+        ')"
+        local scan_total
+        scan_total="$(printf '%s\n' "$filtered_zones" | awk 'NF' | wc -l | tr -d ' ')"
+        if [ "$scan_total" -gt 0 ]; then
+          while IFS=$'\t' read -r z_id z_name; do
+            [ -n "$z_id" ] || continue
+            z_idx=$((z_idx + 1))
+            printf '\r  [%d/%d] Đang quét %-40s' "$z_idx" "$scan_total" "${z_name%.}" >&2
+            found+="$(aws --profile "$r53_profile" route53 list-resource-record-sets \
+              --hosted-zone-id "$z_id" --output json 2>/dev/null \
+              | jq -r --arg pub "$pub_ip" --arg priv "$priv_ip" '
+                .ResourceRecordSets[]
+                | select(.Type == "A" and .ResourceRecords != null)
+                | select(any(.ResourceRecords[]; ($pub != "" and .Value == $pub) or ($priv != "" and .Value == $priv)))
+                | .Name | sub("\\.$"; "")
+              ' 2>/dev/null || true)"$'\n'
+          done <<< "$filtered_zones"
+          echo "" >&2
+        fi
+      fi
       found="$(printf '%s' "$found" | awk 'NF' | sort -u)"
     fi
 
