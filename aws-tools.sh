@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="2.6.0"
+VERSION="2.6.1"
 REPO_RAW_URL="https://raw.githubusercontent.com/thang-brian/aws-tool/refs/heads/master"
 
 if [ -f "$HOME/.aws/aws-tools.env" ]; then
@@ -53,6 +53,10 @@ check_for_updates() {
         echo "✅ Cập nhật thành công! Đang khởi động lại tool..."
         source "$HOME/scripts/aws-tools.sh" "$@"
         return 99 2>/dev/null || exit 99
+    elif [ ! -x "$HOME/scripts/ssm.sh" ]; then
+        mkdir -p "$HOME/scripts"
+        curl -sL "$REPO_RAW_URL/ssm.sh${CACHE_BUST}" -o "$HOME/scripts/ssm.sh"
+        chmod +x "$HOME/scripts/ssm.sh"
     fi
 }
 
@@ -182,6 +186,11 @@ get_ssm_script() {
         local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")" >/dev/null 2>&1 && pwd)"
         if [ -x "$script_dir/ssm.sh" ]; then
             ssm_script="$script_dir/ssm.sh"
+        else
+            mkdir -p "$HOME/scripts"
+            curl -sL "$REPO_RAW_URL/ssm.sh?t=$(date +%s)" -o "$HOME/scripts/ssm.sh"
+            chmod +x "$HOME/scripts/ssm.sh"
+            ssm_script="$HOME/scripts/ssm.sh"
         fi
     fi
     echo "$ssm_script"
