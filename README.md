@@ -36,6 +36,7 @@ Tại Menu, bạn chọn **1** để xác thực Web/SSO, sau đó:
 - **3**: Mở đường hầm (Tunnel) tới Database qua EC2 có SSM `Online` (không cần Bastion)
 - **4**: Auto-Connect DBeaver
 - **5**: Quản lý & kết nối SSH Server / VS Code (trực tiếp qua SSM)
+- **8**: Đăng nhập AWS CodeCommit (tách riêng profile `scm` + tự cấu hình Git để chạy song song với acc chính)
 
 ## 4. Tích hợp thẳng vào DBeaver (Kết nối 1-Click)
 Đây là tính năng tiện lợi nhất. Bạn **không cần mở Terminal**, chỉ cần cấu hình thẳng vào DBeaver.
@@ -60,6 +61,7 @@ Nếu bạn dùng tool khác không có tính năng Before Connection, bạn có
 - `aws-tools tunnel photo [instance_trung_gian]` (Mở hầm DB photo qua EC2 có SSM Online)
 - `aws-tools dbeaver common [instance_trung_gian]` (Mở hầm & Copy Token DB common)
 - `aws-tools server` (Quản lý CRUD Server EC2 & VS Code qua SSM)
+- `aws-tools scm` (Đăng nhập nhanh AWS CodeCommit profile `scm` & tự cấu hình Git)
 
 ## 6. Code trực tiếp trên Server EC2 qua VS Code (SSH FS)
 Tool hỗ trợ mount thẳng thư mục code trên Server EC2 (kể cả Amazon Linux 2 cũ) vào VS Code qua giao thức SSH FS (SFTP) mà không cần cài đặt bất kỳ bộ cài nào lên Server:

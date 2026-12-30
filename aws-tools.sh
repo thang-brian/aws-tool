@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="2.14.0"
+VERSION="2.15.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/thang-brian/aws-tool/refs/heads/master"
 
 if [ -f "$HOME/.aws/aws-tools.env" ]; then
@@ -125,6 +125,9 @@ role_session_name = $IAM_USER
 region = ap-northeast-1
 
 [profile mfa]
+region = ap-northeast-1
+
+[profile scm]
 region = ap-northeast-1
 EOF_CONFIG
         echo "✅ Khởi tạo cấu hình AWS thành công!"
@@ -429,6 +432,45 @@ manage_ssh_servers() {
     python3 "$helper_script"
 }
 
+# ==========================================
+# 8. CODECOMMIT / SCM LOGIN (SEPARATE PROFILE)
+# ==========================================
+run_scm_login() {
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+    local config_file="$HOME/.aws/config"
+    local cc_url="https://git-codecommit.ap-northeast-1.amazonaws.com"
+
+    mkdir -p "$HOME/.aws"
+    if ! grep -q "^\[profile scm\]" "$config_file" 2>/dev/null; then
+        cat <<EOF_SCM >> "$config_file"
+
+[profile scm]
+region = ap-northeast-1
+EOF_SCM
+        echo "⚙️  Đã thêm [profile scm] vào $config_file"
+    fi
+
+    echo "🌍 Đang khởi động trình duyệt để đăng nhập AWS CodeCommit (profile: scm)..."
+    echo "👉 Lưu ý: Chọn đúng tài khoản SCM / CodeCommit trên trình duyệt."
+    aws login --profile scm
+    if [ $? -eq 0 ]; then
+        echo "✅ Đăng nhập AWS CodeCommit (profile: scm) thành công!"
+        aws sts get-caller-identity --profile scm
+
+        if command -v git &> /dev/null; then
+            git config --global --unset-all "credential.${cc_url}.helper" 2>/dev/null
+            git config --global --add "credential.${cc_url}.helper" ""
+            git config --global --add "credential.${cc_url}.helper" '!aws --profile scm codecommit credential-helper $@'
+            git config --global "credential.${cc_url}.UseHttpPath" true
+            echo "✅ Đã cấu hình Git tự động dùng profile 'scm' cho $cc_url"
+        else
+            echo "⚠️  Không tìm thấy lệnh 'git'. Bỏ qua bước tự cấu hình ~/.gitconfig."
+        fi
+    else
+        echo "❌ Đăng nhập thất bại."
+    fi
+}
+
 run_menu() {
     echo "=================================================="
     echo "🚀 BẢNG ĐIỀU KHIỂN TRUNG TÂM (AWS TOOLS) v$VERSION"
@@ -444,8 +486,10 @@ run_menu() {
     echo "5. 💻 Quản lý & Kết nối SSH Server / VS Code (CRUD)"
     echo "6. ⚡ Mở nhanh Web + SSO lần gần nhất (1-Click, không hỏi)"
     echo "7. 🌐 Mở / đổi cấu hình Web test & SSO"
+    echo "--- GIT / CODECOMMIT ---"
+    echo "8. 🔑 Đăng nhập AWS CodeCommit (tách profile 'scm' + tự cấu hình Git)"
     echo "=================================================="
-    printf "👉 Chọn [1-7]: "
+    printf "👉 Chọn [1-8]: "
     read MENU_CHOICE
 
     if [ "$MENU_CHOICE" = "1" ]; then
@@ -515,6 +559,8 @@ run_menu() {
         else
             echo "❌ Không tìm thấy ssm.sh"
         fi
+    elif [ "$MENU_CHOICE" = "8" ]; then
+        run_scm_login
     else
         echo "❌ Không hợp lệ."
     fi
@@ -533,6 +579,7 @@ case "$1" in
     "web") shift; "$(get_ssm_script)" -p prod web "$@" ;;
     "go") "$(get_ssm_script)" -p prod web -q ;;
     "ssm") shift; "$(get_ssm_script)" "$@" ;;
+    "scm"|"git-login") run_scm_login ;;
     "ssh-server"|"server") manage_ssh_servers ;;
     *) 
         setup_aws_config
