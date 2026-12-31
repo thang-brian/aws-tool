@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="2.16.0"
+VERSION="2.16.1"
 REPO_RAW_URL="https://raw.githubusercontent.com/thang-brian/aws-tool/refs/heads/master"
 
 if [ -f "$HOME/.aws/aws-tools.env" ]; then
@@ -435,9 +435,27 @@ manage_ssh_servers() {
 # ==========================================
 # 1. MULTI-ACCOUNT LOGIN & CODECOMMIT GIT SYNC
 # ==========================================
+get_aws_region() {
+    local profile="$1"
+    local region=""
+    if [ -n "$profile" ]; then
+        region=$(aws configure get region --profile "$profile" 2>/dev/null)
+    fi
+    if [ -z "$region" ]; then
+        region=$(aws configure get region 2>/dev/null)
+    fi
+    if [ -z "$region" ]; then
+        region="${AWS_REGION:-${AWS_DEFAULT_REGION:-ap-northeast-1}}"
+    fi
+    printf '%s' "$region"
+}
+
 sync_codecommit_git_config() {
     local profile="${1:-default}"
-    local cc_url="https://git-codecommit.ap-northeast-1.amazonaws.com"
+    local region
+    region=$(get_aws_region "$profile")
+    local cc_url="${CODECOMMIT_URL:-https://git-codecommit.${region}.amazonaws.com}"
+    cc_url="${cc_url%/}"
 
     if ! command -v git &> /dev/null; then
         echo "⚠️  Không tìm thấy lệnh 'git'. Bỏ qua bước tự cấu hình ~/.gitconfig."
@@ -454,7 +472,9 @@ sync_codecommit_git_config() {
         return 0
     fi
 
-    git config --global --get-regexp '^credential\.https://git-codecommit\.ap-northeast-1\.amazonaws\.com/v1/repos/.*\.helper$' 2>/dev/null | while IFS= read -r line; do
+    local cc_url_regex
+    cc_url_regex=$(printf '%s' "$cc_url" | sed 's/\./\\./g')
+    git config --global --get-regexp "^credential\.${cc_url_regex}/v1/repos/.*\.helper$" 2>/dev/null | while IFS= read -r line; do
         if [[ "$line" == *"--profile ${profile} "* ]]; then
             local key="${line%% *}"
             git config --global --unset-all "$key" 2>/dev/null
@@ -516,10 +536,12 @@ run_profile_login() {
 
     mkdir -p "$HOME/.aws"
     if ! grep -q "^\[profile ${profile}\]" "$config_file" 2>/dev/null; then
+        local default_region
+        default_region=$(get_aws_region)
         cat <<EOF_PROFILE >> "$config_file"
 
 [profile ${profile}]
-region = ap-northeast-1
+region = ${default_region}
 EOF_PROFILE
         echo "⚙️  Đã thêm [profile ${profile}] vào $config_file"
     fi
