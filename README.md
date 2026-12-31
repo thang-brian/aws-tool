@@ -31,12 +31,11 @@ Gõ lệnh `aws-tools` (hoặc lệnh cũ `aws-login` đều được) để m�
 ```bash
 aws-tools
 ```
-Tại Menu, bạn chọn **1** để xác thực Web/SSO, sau đó:
+Tại Menu, bạn chọn **1** để xác thực Web/SSO (hỗ trợ Multi-Account: account chính `base`, account `scm` CodeCommit, hoặc thêm account khác chạy song song), sau đó:
 - **2**: Kết nối thẳng EC2 qua Session Manager (`illust`, `photo`, `sso`, ...)
 - **3**: Mở đường hầm (Tunnel) tới Database qua EC2 có SSM `Online` (không cần Bastion)
 - **4**: Auto-Connect DBeaver
 - **5**: Quản lý & kết nối SSH Server / VS Code (trực tiếp qua SSM)
-- **8**: Đăng nhập AWS CodeCommit (tách riêng profile `scm` + tự cấu hình Git để chạy song song với acc chính)
 
 ## 4. Tích hợp thẳng vào DBeaver (Kết nối 1-Click)
 Đây là tính năng tiện lợi nhất. Bạn **không cần mở Terminal**, chỉ cần cấu hình thẳng vào DBeaver.
@@ -61,6 +60,7 @@ Nếu bạn dùng tool khác không có tính năng Before Connection, bạn có
 - `aws-tools tunnel photo [instance_trung_gian]` (Mở hầm DB photo qua EC2 có SSM Online)
 - `aws-tools dbeaver common [instance_trung_gian]` (Mở hầm & Copy Token DB common)
 - `aws-tools server` (Quản lý CRUD Server EC2 & VS Code qua SSM)
+- `aws-tools login [base|scm|all|<profile>]` (Đăng nhập Multi-Account & tự đồng bộ Git CodeCommit)
 - `aws-tools scm` (Đăng nhập nhanh AWS CodeCommit profile `scm` & tự cấu hình Git)
 
 ## 6. Code trực tiếp trên Server EC2 qua VS Code (SSH FS)

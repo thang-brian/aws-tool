@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="2.15.0"
+VERSION="2.16.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/thang-brian/aws-tool/refs/heads/master"
 
 if [ -f "$HOME/.aws/aws-tools.env" ]; then
@@ -433,41 +433,158 @@ manage_ssh_servers() {
 }
 
 # ==========================================
-# 8. CODECOMMIT / SCM LOGIN (SEPARATE PROFILE)
+# 1. MULTI-ACCOUNT LOGIN & CODECOMMIT GIT SYNC
 # ==========================================
-run_scm_login() {
-    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
-    local config_file="$HOME/.aws/config"
+sync_codecommit_git_config() {
+    local profile="${1:-default}"
     local cc_url="https://git-codecommit.ap-northeast-1.amazonaws.com"
 
-    mkdir -p "$HOME/.aws"
-    if ! grep -q "^\[profile scm\]" "$config_file" 2>/dev/null; then
-        cat <<EOF_SCM >> "$config_file"
-
-[profile scm]
-region = ap-northeast-1
-EOF_SCM
-        echo "⚙️  Đã thêm [profile scm] vào $config_file"
+    if ! command -v git &> /dev/null; then
+        echo "⚠️  Không tìm thấy lệnh 'git'. Bỏ qua bước tự cấu hình ~/.gitconfig."
+        return 0
     fi
 
-    echo "🌍 Đang khởi động trình duyệt để đăng nhập AWS CodeCommit (profile: scm)..."
-    echo "👉 Lưu ý: Chọn đúng tài khoản SCM / CodeCommit trên trình duyệt."
-    aws login --profile scm
-    if [ $? -eq 0 ]; then
-        echo "✅ Đăng nhập AWS CodeCommit (profile: scm) thành công!"
-        aws sts get-caller-identity --profile scm
+    git config --global "credential.${cc_url}.UseHttpPath" true
+    git config --global --unset-all "credential.${cc_url}.helper" 2>/dev/null
+    git config --global --add "credential.${cc_url}.helper" ""
+    git config --global --add "credential.${cc_url}.helper" '!aws --profile default codecommit credential-helper $@'
 
-        if command -v git &> /dev/null; then
-            git config --global --unset-all "credential.${cc_url}.helper" 2>/dev/null
-            git config --global --add "credential.${cc_url}.helper" ""
-            git config --global --add "credential.${cc_url}.helper" '!aws --profile scm codecommit credential-helper $@'
-            git config --global "credential.${cc_url}.UseHttpPath" true
-            echo "✅ Đã cấu hình Git tự động dùng profile 'scm' cho $cc_url"
-        else
-            echo "⚠️  Không tìm thấy lệnh 'git'. Bỏ qua bước tự cấu hình ~/.gitconfig."
+    if [ "$profile" = "default" ] || [ "$profile" = "base" ]; then
+        echo "✅ Đã cấu hình Git CodeCommit mặc định dùng profile 'default' cho $cc_url"
+        return 0
+    fi
+
+    git config --global --get-regexp '^credential\.https://git-codecommit\.ap-northeast-1\.amazonaws\.com/v1/repos/.*\.helper$' 2>/dev/null | while IFS= read -r line; do
+        if [[ "$line" == *"--profile ${profile} "* ]]; then
+            local key="${line%% *}"
+            git config --global --unset-all "$key" 2>/dev/null
         fi
+    done
+
+    local repos
+    repos=$(aws codecommit list-repositories --profile "$profile" --query 'repositories[].repositoryName' --output text 2>/dev/null)
+    if [ -z "$repos" ] || [ "$repos" = "None" ]; then
+        echo "⚠️  Không tìm thấy repo CodeCommit nào cho profile '$profile' (vẫn giữ mặc định 'default')."
+        return 0
+    fi
+
+    local repo_list
+    repo_list=$(printf '%s\n' "$repos" | tr '\t' '\n' | sed '/^$/d')
+    local count
+    count=$(printf '%s\n' "$repo_list" | wc -l | tr -d ' ')
+
+    printf '%s\n' "$repo_list" | while IFS= read -r repo; do
+        [ -z "$repo" ] && continue
+        local repo_url="${cc_url}/v1/repos/${repo}"
+        git config --global --unset-all "credential.${repo_url}.helper" 2>/dev/null
+        git config --global --add "credential.${repo_url}.helper" ""
+        git config --global --add "credential.${repo_url}.helper" "!aws --profile ${profile} codecommit credential-helper \$@"
+    done
+
+    echo "✅ Đã cấu hình Git tự động dùng profile '$profile' cho $count repo CodeCommit (mặc định vẫn giữ 'default')."
+}
+
+run_base_login() {
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+    local cred_file="$HOME/.aws/credentials"
+    if [ -f "$cred_file" ]; then
+        mv "$cred_file" "${cred_file}_bk_$(date +%Y%m%d_%H%M%S)"
+        echo "🗑️  Đã vô hiệu hóa file credentials cũ (chuyển thành credentials_bk) để an toàn 100%!"
+    fi
+
+    echo "🌍 Đang khởi động trình duyệt để đăng nhập SSO (account chính: base/default)..."
+    aws login --profile base
+    if [ $? -eq 0 ]; then
+        echo "✅ Đăng nhập Web thành công!"
+        aws sts get-caller-identity
+        sync_codecommit_git_config "default"
     else
         echo "❌ Đăng nhập thất bại."
+        return 1
+    fi
+}
+
+run_profile_login() {
+    local profile="${1:-scm}"
+    if ! [[ "$profile" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+        echo "❌ Tên profile không hợp lệ: '$profile' (chỉ dùng chữ, số, '-' hoặc '_')."
+        return 1
+    fi
+
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+    local config_file="$HOME/.aws/config"
+
+    mkdir -p "$HOME/.aws"
+    if ! grep -q "^\[profile ${profile}\]" "$config_file" 2>/dev/null; then
+        cat <<EOF_PROFILE >> "$config_file"
+
+[profile ${profile}]
+region = ap-northeast-1
+EOF_PROFILE
+        echo "⚙️  Đã thêm [profile ${profile}] vào $config_file"
+    fi
+
+    echo "🌍 Đang khởi động trình duyệt để đăng nhập AWS (profile: ${profile})..."
+    echo "👉 Lưu ý: Chọn đúng tài khoản ${profile} trên trình duyệt."
+    aws login --profile "$profile"
+    if [ $? -eq 0 ]; then
+        echo "✅ Đăng nhập AWS (profile: ${profile}) thành công!"
+        aws sts get-caller-identity --profile "$profile"
+        sync_codecommit_git_config "$profile"
+    else
+        echo "❌ Đăng nhập thất bại."
+        return 1
+    fi
+}
+
+run_login_menu() {
+    local target="$1"
+    if [ -n "$target" ]; then
+        case "$target" in
+            "base"|"default") run_base_login ;;
+            "scm") run_profile_login "scm" ;;
+            "all")
+                run_base_login || return 1
+                printf "👉 Hãy chuyển sang account SCM trên trình duyệt rồi nhấn [Enter] để tiếp tục..."
+                read _
+                run_profile_login "scm"
+                ;;
+            *) run_profile_login "$target" ;;
+        esac
+        return $?
+    fi
+
+    echo "=================================================="
+    echo "🔑 ĐĂNG NHẬP AWS (MULTI-ACCOUNT)"
+    echo "=================================================="
+    echo "1) Account chính (base / default) - SSM, DB, DBeaver & CodeCommit acc chính"
+    echo "2) Account SCM (scm) - AWS CodeCommit acc SCM"
+    echo "3) Cả 2 account (base + scm) - Đăng nhập lần lượt để dùng song song"
+    echo "4) Thêm / đăng nhập account khác (nhập tên profile)"
+    echo "=================================================="
+    printf "👉 Chọn [1-4]: "
+    read LOGIN_CHOICE
+
+    if [ "$LOGIN_CHOICE" = "1" ]; then
+        run_base_login
+    elif [ "$LOGIN_CHOICE" = "2" ]; then
+        run_profile_login "scm"
+    elif [ "$LOGIN_CHOICE" = "3" ]; then
+        run_base_login || return 1
+        printf "👉 Hãy chuyển sang account SCM trên trình duyệt rồi nhấn [Enter] để tiếp tục..."
+        read _
+        run_profile_login "scm"
+    elif [ "$LOGIN_CHOICE" = "4" ]; then
+        printf "👉 Nhập tên profile muốn đăng nhập (VD: scm2): "
+        read CUSTOM_PROFILE
+        if [ -z "$CUSTOM_PROFILE" ]; then
+            echo "❌ Tên profile không được để trống."
+            return 1
+        fi
+        run_profile_login "$CUSTOM_PROFILE"
+    else
+        echo "❌ Lựa chọn không hợp lệ."
+        return 1
     fi
 }
 
@@ -476,7 +593,7 @@ run_menu() {
     echo "🚀 BẢNG ĐIỀU KHIỂN TRUNG TÂM (AWS TOOLS) v$VERSION"
     echo "=================================================="
     echo "--- ĐĂNG NHẬP ---"
-    echo "1. Đăng nhập qua Web / SSO (All in-One - Loại bỏ cơ chế Access keys)"
+    echo "1. 🔑 Đăng nhập AWS (Multi-Account: Chính / SCM CodeCommit / Thêm account)"
     echo "👉 Lần sử dụng tool đầu tiên: rm -rf ~/.aws/login/cache/*"
     echo "👉 Switch back role đang dùng ở web về lại default"
     echo "--- KẾT NỐI SERVER & DB (SSM) ---"
@@ -486,28 +603,12 @@ run_menu() {
     echo "5. 💻 Quản lý & Kết nối SSH Server / VS Code (CRUD)"
     echo "6. ⚡ Mở nhanh Web + SSO lần gần nhất (1-Click, không hỏi)"
     echo "7. 🌐 Mở / đổi cấu hình Web test & SSO"
-    echo "--- GIT / CODECOMMIT ---"
-    echo "8. 🔑 Đăng nhập AWS CodeCommit (tách profile 'scm' + tự cấu hình Git)"
     echo "=================================================="
-    printf "👉 Chọn [1-8]: "
+    printf "👉 Chọn [1-7]: "
     read MENU_CHOICE
 
     if [ "$MENU_CHOICE" = "1" ]; then
-        unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
-        CRED_FILE="$HOME/.aws/credentials"
-        if [ -f "$CRED_FILE" ]; then
-            mv "$CRED_FILE" "${CRED_FILE}_bk_$(date +%Y%m%d_%H%M%S)"
-            echo "🗑️  Đã vô hiệu hóa file credentials cũ (chuyển thành credentials_bk) để an toàn 100%!"
-        fi
-        
-        echo "🌍 Đang khởi động trình duyệt để đăng nhập SSO..."
-        aws login --profile base
-        if [ $? -eq 0 ]; then
-            echo "✅ Đăng nhập Web thành công!"
-            aws sts get-caller-identity
-        else
-            echo "❌ Đăng nhập thất bại."
-        fi
+        run_login_menu
     elif [ "$MENU_CHOICE" = "2" ]; then
         run_ssm_connect
     elif [ "$MENU_CHOICE" = "3" ]; then
@@ -559,8 +660,6 @@ run_menu() {
         else
             echo "❌ Không tìm thấy ssm.sh"
         fi
-    elif [ "$MENU_CHOICE" = "8" ]; then
-        run_scm_login
     else
         echo "❌ Không hợp lệ."
     fi
@@ -573,13 +672,14 @@ check_for_updates
 if [ $? -eq 99 ]; then return 0 2>/dev/null || exit 0; fi
 
 case "$1" in
+    "login") run_login_menu "$2" ;;
     "tunnel") run_tunnel "$2" "$3" ;;
     "dbeaver") run_dbeaver "$2" "$3" ;;
     "ssh") shift; "$(get_ssm_script)" -p prod connect "$@" ;;
     "web") shift; "$(get_ssm_script)" -p prod web "$@" ;;
     "go") "$(get_ssm_script)" -p prod web -q ;;
     "ssm") shift; "$(get_ssm_script)" "$@" ;;
-    "scm"|"git-login") run_scm_login ;;
+    "scm"|"git-login") run_profile_login "scm" ;;
     "ssh-server"|"server") manage_ssh_servers ;;
     *) 
         setup_aws_config
